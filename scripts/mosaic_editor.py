@@ -35,7 +35,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QGridLayout, QFrame, QLabel, QPushButton, QFileDialog, QCheckBox,
     QSpinBox, QDoubleSpinBox, QMessageBox, QScrollArea, QColorDialog,
-    QInputDialog, QDialog, QDialogButtonBox,
+    QInputDialog, QDialog, QDialogButtonBox, QComboBox,
 )
 from PyQt5.QtCore import Qt, QRectF, QPointF, QBuffer, pyqtSignal
 from PyQt5.QtGui import (
@@ -187,6 +187,20 @@ def build_image_fill(polygon_points, bg_rgba: np.ndarray):
     fill_qimg = QImage(crop.data, w, h, w * 4,
                        QImage.Format_RGBA8888).copy()
     return fill_qimg, (x0, y0, w, h)
+
+
+# Palette color math is shared with IMAGE_TO_MOSAIC/scripts/color_fix.py
+# (.cpal palette files, Lab nearest-color, k-means "keep shading").
+_COLOR_FIX_DIR = Path(__file__).resolve().parent.parent / "IMAGE_TO_MOSAIC" / "scripts"
+PALETTE_DIR = _COLOR_FIX_DIR.parent / "output" / "palettes"
+
+
+def _color_fix():
+    """Lazy import of color_fix (only needed when applying a palette)."""
+    if str(_COLOR_FIX_DIR) not in sys.path:
+        sys.path.insert(0, str(_COLOR_FIX_DIR))
+    import color_fix
+    return color_fix
 
 
 def _qimage_to_numpy_rgba(qimg: QImage) -> np.ndarray | None:
@@ -2305,6 +2319,88 @@ class MosaicCanvas(QWidget):
         self.update()
         return True
 
+    def apply_palette_to_affected(self, palette_rgb: list, keep_shading: bool,
+                                  keep_white: bool) -> int:
+        """Recolor every polygon in ⇢-checked layers onto `palette_rgb`
+        (list of (r,g,b)) — same algorithm as color_fix.py:
+          * Snap (keep_shading=False): each pixel → nearest palette color.
+          * Recolor (keep_shading=True): k-means ALL affected pixels into
+            len(palette) clusters (one shared clustering, so equal colors
+            in different polygons map identically), move each cluster
+            onto a distinct palette color, keep per-pixel shading offset.
+        Solid fills recolor their `color`; image fills recolor both
+        `fill_qimg` and `orig_fill_qimg`. Alpha untouched. Pure white is
+        preserved when keep_white. Undoable. Returns polygons changed."""
+        cf = _color_fix()
+        gids = {g['id'] for g in self.groups if g.get('affected', True)}
+        targets = [p for p in self.polygons if p['group_id'] in gids]
+        if not targets or not palette_rgb:
+            return 0
+        pal_rgb = np.array(palette_rgb, np.uint8)
+        pal_lab = cf.rgb_to_lab(pal_rgb)
+
+        # Collect each target's arrays once.
+        imgs = []   # (poly, key, rgba)
+        for p in targets:
+            for key in ('fill_qimg', 'orig_fill_qimg'):
+                if p.get(key) is not None:
+                    arr = _qimage_to_numpy_rgba(p[key])
+                    if arr is not None:
+                        imgs.append((p, key, arr))
+
+        def _is_white(rgb):
+            return (rgb == 255).all(1)
+
+        # Build the color → color mapping function (Lab in, RGB out).
+        if keep_shading:
+            # Shared clustering over all affected pixels (subsampled).
+            rng = np.random.default_rng(0)
+            samples = []
+            for _p, key, arr in imgs:
+                if key != 'fill_qimg':
+                    continue
+                rgb = arr[:, :, :3].reshape(-1, 3)[arr[:, :, 3].reshape(-1) > 0]
+                if keep_white:
+                    rgb = rgb[~_is_white(rgb)]
+                if len(rgb) > 20000:
+                    rgb = rgb[rng.choice(len(rgb), 20000, replace=False)]
+                samples.append(rgb)
+            for p in targets:
+                c = p.get('color')
+                if c is not None and p.get('fill_type') != 'image':
+                    samples.append(np.array([[c.red(), c.green(), c.blue()]], np.uint8))
+            allrgb = np.concatenate(samples) if samples else pal_rgb
+            centers, _w = cf.kmeans_lab(cf.rgb_to_lab(allrgb), len(pal_rgb))
+            offset = pal_lab[cf.match_one_to_one(centers, pal_lab)] - centers
+
+            def _map(rgb):
+                lab = cf.rgb_to_lab(rgb)
+                return cf.lab_to_rgb(lab + offset[cf.nearest_index(lab, centers)])
+        else:
+            def _map(rgb):
+                return pal_rgb[cf.nearest_index(cf.rgb_to_lab(rgb), pal_lab)]
+
+        def _recolor(rgb):
+            out = _map(rgb)
+            if keep_white:
+                bg = _is_white(rgb)
+                out[_is_white(out) & ~bg] = 254   # never turn a tile pixel white
+                out[bg] = 255
+            return out
+
+        self._push_undo()
+        for p, key, arr in imgs:
+            h, w = arr.shape[:2]
+            arr[:, :, :3] = _recolor(arr[:, :, :3].reshape(-1, 3)).reshape(h, w, 3)
+            p[key] = QImage(arr.data, w, h, w * 4, QImage.Format_RGBA8888).copy()
+        for p in targets:
+            c = p.get('color')
+            if c is not None:
+                r, g, b = _recolor(np.array([[c.red(), c.green(), c.blue()]], np.uint8))[0]
+                p['color'] = QColor(int(r), int(g), int(b), c.alpha())
+        self.update()
+        return len(targets)
+
     def keyReleaseEvent(self, ev):
         """Releasing Shift ends the Shift+click copy workflow — the
         next Shift+press picks a fresh source instead of pasting onto
@@ -2923,6 +3019,39 @@ class MosaicEditorWindow(QMainWindow):
         row.addWidget(self.undo_btn)
         sb.addLayout(row)
 
+        # Palette — color_fix.py functionality applied to ⇢ layers.
+        sb.addWidget(self._section_label("Palette"))
+        self.palette: list = []          # [(r, g, b), ...]
+        self.palette_name = ""
+        row = QHBoxLayout()
+        btn_load_pal = QPushButton("Load Palette…")
+        btn_load_pal.setToolTip("Load a .cpal palette (made in color_fix.py).")
+        btn_load_pal.clicked.connect(self.on_load_palette)
+        row.addWidget(btn_load_pal)
+        self.palette_lbl = QLabel("(none)")
+        self.palette_lbl.setStyleSheet("font-size: 11px; color: #555;")
+        row.addWidget(self.palette_lbl, 1)
+        sb.addLayout(row)
+        self.palette_swatches = QLabel()
+        sb.addWidget(self.palette_swatches)
+        row = QHBoxLayout()
+        self.palette_mode = QComboBox()
+        self.palette_mode.addItems(["Snap (flat)", "Recolor (keep shading)"])
+        row.addWidget(self.palette_mode, 1)
+        self.palette_keep_white = QCheckBox("Keep white")
+        self.palette_keep_white.setChecked(True)
+        self.palette_keep_white.setToolTip(
+            "Pure white (255,255,255) pixels stay white and no other\n"
+            "pixel becomes pure white (white = tile background).")
+        row.addWidget(self.palette_keep_white)
+        sb.addLayout(row)
+        btn_apply_pal = QPushButton("Apply Palette to ⇢ Layers")
+        btn_apply_pal.setToolTip(
+            "Recolor every polygon in the ⇢-checked layers onto the\n"
+            "loaded palette. Undoable with Ctrl+Z.")
+        btn_apply_pal.clicked.connect(self.on_apply_palette)
+        sb.addWidget(btn_apply_pal)
+
         sb.addSpacing(8)
         sb.addWidget(self._section_label("View"))
         self.polygon_lines_cb = QCheckBox("Show polygon lines")
@@ -3450,6 +3579,14 @@ class MosaicEditorWindow(QMainWindow):
 
         mm  = float(self.tile_size_spin.value())
         dpi = int  (self.dpi_spin.value())
+        try:
+            import ezdxf  # noqa: F401 — fail loudly, not as "no DXF found"
+        except ImportError:
+            QMessageBox.critical(
+                self, "Save Tile Image",
+                "The 'ezdxf' Python package is not installed, so DXF files "
+                "cannot be read.\n\nInstall it with:\n  python -m pip install ezdxf")
+            return
         try:
             saved, no_dxf, other = self._save_tiles_via_dxf(
                 ox, oy, selected, dxf_dir, out_dir,
@@ -4056,6 +4193,60 @@ class MosaicEditorWindow(QMainWindow):
             f"Erased {n_p} polygon(s) and {n_g} layer(s). "
             f"Ctrl+Z to undo."
         )
+
+    def on_load_palette(self) -> None:
+        start = str(PALETTE_DIR if PALETTE_DIR.exists() else Path.cwd())
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Palette", start, "Palette (*.cpal *.json)")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            pal = [tuple(int(x) for x in c["rgb"]) for c in data["colors"]]
+            if not pal:
+                raise ValueError("palette has no colors")
+        except Exception as e:
+            QMessageBox.critical(self, "Load Palette", f"Invalid palette file:\n{e}")
+            return
+        self.palette = pal
+        self.palette_name = Path(path).stem
+        self.palette_lbl.setText(f"{self.palette_name} ({len(pal)})")
+        # Swatch strip: up to 64 colors, 8 px each.
+        n = min(len(pal), 64)
+        pm = QPixmap(max(1, n) * 8, 14)
+        pm.fill(Qt.transparent)
+        qp = QPainter(pm)
+        for i, (r, g, b) in enumerate(pal[:n]):
+            qp.fillRect(i * 8, 0, 8, 14, QColor(r, g, b))
+        qp.end()
+        self.palette_swatches.setPixmap(pm)
+        self.palette_swatches.setToolTip(" ".join(
+            f"#{r:02x}{g:02x}{b:02x}" for r, g, b in pal))
+        self.statusBar().showMessage(f"Loaded palette {Path(path).name}")
+
+    def on_apply_palette(self) -> None:
+        if not self.palette:
+            QMessageBox.information(self, "Apply Palette", "Load a palette first.")
+            return
+        gids = {g['id'] for g in self.canvas.groups if g.get('affected', True)}
+        if not any(p['group_id'] in gids for p in self.canvas.polygons):
+            QMessageBox.information(
+                self, "Apply Palette",
+                "No affected layers — tick the ⇢ column on the layers to recolor.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            n = self.canvas.apply_palette_to_affected(
+                self.palette, self.palette_mode.currentIndex() == 1,
+                self.palette_keep_white.isChecked())
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Apply Palette", f"{type(e).__name__}: {e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.statusBar().showMessage(
+            f"Applied palette '{self.palette_name}' "
+            f"({self.palette_mode.currentText()}) to {n} polygon(s). Ctrl+Z to undo.")
 
     def on_undo(self) -> None:
         """Undo the most recent mutation. Rebuilds the layers panel

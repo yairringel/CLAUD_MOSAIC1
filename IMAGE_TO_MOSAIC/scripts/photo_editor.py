@@ -39,7 +39,7 @@ INPUT_DIR = ROOT / "input"
 PROMPTS_DIR = ROOT / "prompts"
 BG_FILL_PROMPT_FILE = PROMPTS_DIR / "background_fill_roman_mosaic.txt"
 
-DEFAULT_MODEL = "gemini-3-pro-image-preview"        # Nano Banana Pro
+DEFAULT_MODEL = "gemini-3-pro-image"        # Nano Banana Pro (GA; "-preview" is v1beta-only)
 GENERATION_IMAGE_SIZE = "4K"                         # matches the prompt text
 GENERATION_ASPECT = "1:1"
 
@@ -236,7 +236,19 @@ class GenerationWorker(QThread):
                     break
 
             if result_bytes is None:
-                self.failed.emit("No image returned (safety filter or empty response).")
+                details = []
+                fb = getattr(response, "prompt_feedback", None)
+                if fb is not None and getattr(fb, "block_reason", None):
+                    details.append(f"Prompt blocked: {fb.block_reason} {getattr(fb, 'block_reason_message', '') or ''}")
+                for i, c in enumerate(response.candidates or []):
+                    details.append(f"Candidate {i}: finish_reason={getattr(c, 'finish_reason', None)} "
+                                   f"{getattr(c, 'finish_message', '') or ''}")
+                    for p in (c.content.parts if c.content else []) or []:
+                        if getattr(p, "text", None):
+                            details.append(f"Model text: {p.text[:500]}")
+                if not response.candidates:
+                    details.append("No candidates in response.")
+                self.failed.emit("No image returned.\n\n" + "\n".join(details))
                 return
             self.finished_ok.emit(result_bytes)
         except Exception as e:
