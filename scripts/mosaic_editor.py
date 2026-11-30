@@ -35,7 +35,8 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QGridLayout, QFrame, QLabel, QPushButton, QFileDialog, QCheckBox,
     QSpinBox, QDoubleSpinBox, QMessageBox, QScrollArea, QColorDialog,
-    QInputDialog, QDialog, QDialogButtonBox, QComboBox,
+    QInputDialog, QDialog, QDialogButtonBox, QComboBox, QSplitter,
+    QSizePolicy,
 )
 from PyQt5.QtCore import Qt, QRectF, QPointF, QBuffer, pyqtSignal
 from PyQt5.QtGui import (
@@ -2701,7 +2702,7 @@ class LayersPanel(QScrollArea):
         self._inner  = QWidget()
         self._layout = QVBoxLayout(self._inner)
         self._layout.setContentsMargins(4, 4, 4, 4)
-        self._layout.setSpacing(4)
+        self._layout.setSpacing(5)
         self._layout.addStretch()
         self.setWidget(self._inner)
 
@@ -2730,7 +2731,7 @@ class LayersPanel(QScrollArea):
             row.setFrameStyle(QFrame.StyledPanel)
             row.setStyleSheet("background-color: #eef2ff;")
             row_lay = QHBoxLayout(row)
-            row_lay.setContentsMargins(4, 2, 4, 2); row_lay.setSpacing(4)
+            row_lay.setContentsMargins(6, 5, 6, 5); row_lay.setSpacing(4)
 
             vis_cb = self._mini_checkbox(True, enabled=False,
                                          tip="Canvas background is always visible while loaded.")
@@ -2753,7 +2754,7 @@ class LayersPanel(QScrollArea):
             row.setFrameStyle(QFrame.StyledPanel)
             row.setStyleSheet("background-color: #f5f5f5;")
             row_lay = QHBoxLayout(row)
-            row_lay.setContentsMargins(4, 2, 4, 2)
+            row_lay.setContentsMargins(6, 5, 6, 5)
             row_lay.setSpacing(4)
 
             vis_cb = self._mini_checkbox(
@@ -2777,12 +2778,12 @@ class LayersPanel(QScrollArea):
             row_lay.addWidget(act_cb)
 
             lbl = QLabel(f"[{g['kind']}] {g['name']}")
-            lbl.setStyleSheet("font-size: 11px;")
+            lbl.setStyleSheet("font-size: 13px;")
             lbl.setWordWrap(False)
             row_lay.addWidget(lbl, 1)
 
             del_btn = QPushButton("×")
-            del_btn.setFixedSize(22, 22)
+            del_btn.setFixedSize(28, 28)
             del_btn.setToolTip("Delete every polygon in this layer.")
             del_btn.clicked.connect(
                 lambda _=False, gid=g['id']: self._on_delete_group(gid)
@@ -2794,9 +2795,9 @@ class LayersPanel(QScrollArea):
     @staticmethod
     def _mini_label(text: str) -> QLabel:
         lbl = QLabel(text)
-        lbl.setFixedWidth(16)
+        lbl.setFixedWidth(24)
         lbl.setAlignment(Qt.AlignCenter)
-        lbl.setStyleSheet("font-size: 11px; color: #555;")
+        lbl.setStyleSheet("font-size: 14px; color: #555;")
         return lbl
 
     @staticmethod
@@ -2804,7 +2805,8 @@ class LayersPanel(QScrollArea):
         cb = QCheckBox()
         cb.setChecked(checked)
         cb.setEnabled(enabled)
-        cb.setFixedWidth(16)
+        cb.setFixedWidth(24)
+        cb.setStyleSheet("QCheckBox::indicator { width: 18px; height: 18px; }")
         cb.setToolTip(tip)
         return cb
 
@@ -2841,11 +2843,18 @@ class MosaicEditorWindow(QMainWindow):
         cf_lay.addWidget(self.canvas)
 
         # ── sidebar ───────────────────────────────────────────────────
-        sidebar = QFrame()
+        # Sidebar = vertical splitter: tools (scrollable) on top, Layers
+        # below. Drag the divider to give either part more room.
+        sidebar = QSplitter(Qt.Vertical)
         sidebar.setFrameStyle(QFrame.StyledPanel)
-        sidebar.setMinimumWidth(260)
-        sidebar.setMaximumWidth(320)
-        sb = QVBoxLayout(sidebar)
+        sidebar.setMinimumWidth(300)
+        sidebar.setChildrenCollapsible(False)
+        sidebar.setHandleWidth(8)
+        sidebar.setStyleSheet(
+            "QSplitter::handle { background: #c8c8c8; }"
+            "QSplitter::handle:hover { background: #8aa4ff; }")
+        tools_inner = QWidget()
+        sb = QVBoxLayout(tools_inner)
         sb.setContentsMargins(6, 6, 6, 6); sb.setSpacing(6)
 
         sb.addWidget(self._section_label("Load"))
@@ -3030,13 +3039,20 @@ class MosaicEditorWindow(QMainWindow):
         row.addWidget(btn_load_pal)
         self.palette_lbl = QLabel("(none)")
         self.palette_lbl.setStyleSheet("font-size: 11px; color: #555;")
+        # Ignored width → long names / wide swatches never widen the sidebar.
+        self.palette_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row.addWidget(self.palette_lbl, 1)
         sb.addLayout(row)
         self.palette_swatches = QLabel()
+        self.palette_swatches.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.palette_swatches.setFixedHeight(14)
+        self.palette_swatches.setScaledContents(True)
         sb.addWidget(self.palette_swatches)
         row = QHBoxLayout()
         self.palette_mode = QComboBox()
         self.palette_mode.addItems(["Snap (flat)", "Recolor (keep shading)"])
+        self.palette_mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.palette_mode.setMinimumContentsLength(10)
         row.addWidget(self.palette_mode, 1)
         self.palette_keep_white = QCheckBox("Keep white")
         self.palette_keep_white.setChecked(True)
@@ -3105,10 +3121,31 @@ class MosaicEditorWindow(QMainWindow):
         row.addWidget(self._grid_color_btn)
         sb.addLayout(row)
 
-        sb.addSpacing(8)
-        sb.addWidget(self._section_label("Layers"))
+        sb.addStretch(1)
+        tools_scroll = QScrollArea()
+        tools_scroll.setWidgetResizable(True)
+        tools_scroll.setFrameShape(QFrame.NoFrame)
+        tools_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        tools_scroll.setWidget(tools_inner)
+        sidebar.addWidget(tools_scroll)
+        # The scroll area doesn't propagate its content's width, so pin
+        # it: the sidebar is always exactly wide enough for every tool
+        # (no clipping on the right); only vertical scrolling remains.
+        tools_scroll.setMinimumWidth(
+            tools_inner.minimumSizeHint().width()
+            + tools_scroll.verticalScrollBar().sizeHint().width() + 4)
+
+        layers_box = QWidget()
+        lb = QVBoxLayout(layers_box)
+        lb.setContentsMargins(6, 4, 6, 6); lb.setSpacing(4)
+        lb.addWidget(self._section_label("Layers"))
         self.layers_panel = LayersPanel(self.canvas)
-        sb.addWidget(self.layers_panel, 1)
+        self.layers_panel.setMinimumHeight(120)
+        lb.addWidget(self.layers_panel, 1)
+        sidebar.addWidget(layers_box)
+        sidebar.setStretchFactor(0, 2)
+        sidebar.setStretchFactor(1, 3)       # layers get ~60% of height
+        sidebar.setSizes([400, 600])
 
         # ── right-side canvas toolbar ─────────────────────────────
         # Tool buttons for direct-manipulation modes on the canvas.
@@ -4210,7 +4247,9 @@ class MosaicEditorWindow(QMainWindow):
             return
         self.palette = pal
         self.palette_name = Path(path).stem
-        self.palette_lbl.setText(f"{self.palette_name} ({len(pal)})")
+        name = self.palette_name if len(self.palette_name) <= 22 else self.palette_name[:20] + "…"
+        self.palette_lbl.setText(f"{name} ({len(pal)})")
+        self.palette_lbl.setToolTip(self.palette_name)
         # Swatch strip: up to 64 colors, 8 px each.
         n = min(len(pal), 64)
         pm = QPixmap(max(1, n) * 8, 14)
