@@ -686,6 +686,104 @@ class MosaicCanvas(QWidget):
         self.update()
         return before - len(self.polygons)
 
+    # ── chosen elements (layers whose ⇢ checkbox is ticked) ───────────
+    ELEMENTS_VERSION = 1
+
+    def chosen_group_ids(self) -> list[int]:
+        """Ids of the layers whose ⇢ (affected) checkbox is ticked."""
+        return [g['id'] for g in self.groups if g.get('affected', True)]
+
+    def delete_chosen_groups(self) -> tuple[int, int]:
+        """Erase every chosen layer and its polygons in ONE undo step.
+        Returns (layers_removed, polygons_removed)."""
+        gids = set(self.chosen_group_ids())
+        if not gids:
+            return (0, 0)
+        self._push_undo()
+        before = len(self.polygons)
+        self.polygons = [p for p in self.polygons if p['group_id'] not in gids]
+        self.groups   = [g for g in self.groups   if g['id'] not in gids]
+        self.selected_index = -1
+        self.update()
+        return (len(gids), before - len(self.polygons))
+
+    def save_elements(self, path: str) -> tuple[int, int]:
+        """Write the chosen layers (+ their polygons, fills embedded as
+        PNG bytes, world positions kept) to a .mel pickle file.
+        Returns (layers_saved, polygons_saved)."""
+        gids = set(self.chosen_group_ids())
+        groups = [dict(g) for g in self.groups if g['id'] in gids]
+        polys = []
+        for p in self.polygons:
+            if p['group_id'] not in gids:
+                continue
+            polys.append({
+                'points':    list(p['points']),
+                'fill_type': p['fill_type'],
+                'color':     self._qcolor_to_tuple(p['color']),
+                'fill_png':  self._qimage_to_png_bytes(p.get('fill_qimg')),
+                'fill_bbox': p.get('fill_bbox'),
+                'orig_points': (list(p['orig_points'])
+                                if p.get('orig_points') is not None else None),
+                'orig_fill_png': self._qimage_to_png_bytes(p.get('orig_fill_qimg')),
+                'orig_fill_bbox': p.get('orig_fill_bbox'),
+                'image_zoom': float(p.get('image_zoom', 1.0)),
+                'source_points': (list(p['source_points'])
+                                  if p.get('source_points') is not None else None),
+                'group_id':  p['group_id'],
+            })
+        data = {'kind': 'mosaic_editor_elements',
+                'version': self.ELEMENTS_VERSION,
+                'groups': groups, 'polygons': polys}
+        with open(path, 'wb') as f:
+            pickle.dump(data, f)
+        return (len(groups), len(polys))
+
+    def load_elements(self, path: str) -> tuple[int, int]:
+        """APPEND the layers stored in a .mel file. Each stored layer
+        becomes a new layer (fresh id), polygons keep their saved world
+        positions. One undo step. Returns (layers_added, polygons_added)."""
+        with open(path, 'rb') as f:
+            data = pickle.load(f)
+        if not isinstance(data, dict) or data.get('kind') != 'mosaic_editor_elements':
+            raise ValueError("Not a mosaic_editor elements (.mel) file.")
+        self._push_undo()
+        gid_map: dict[int, int] = {}
+        for g in data.get('groups', []):
+            new_id = self.add_group(g.get('name', 'element'), g.get('kind', 'element'),
+                                    g.get('source_path'))
+            ng = self.groups[-1]
+            ng['visible'] = bool(g.get('visible', True))
+            ng['affected'] = bool(g.get('affected', True))
+            ng['applied_scale'] = float(g.get('applied_scale', 1.0))
+            gid_map[int(g['id'])] = new_id
+        added = 0
+        for p in data.get('polygons', []):
+            old = int(p['group_id'])
+            if old not in gid_map:
+                gid_map[old] = self.add_group('element', 'element')
+            self.polygons.append({
+                'points':    [(float(x), float(y)) for x, y in p['points']],
+                'fill_type': p.get('fill_type', 'none'),
+                'color':     self._tuple_to_qcolor(p.get('color', (0, 0, 0, 0))),
+                'fill_qimg': self._png_bytes_to_qimage(p.get('fill_png')),
+                'fill_bbox': (tuple(p['fill_bbox'])
+                              if p.get('fill_bbox') is not None else None),
+                'orig_points': ([(float(x), float(y)) for x, y in p['orig_points']]
+                                if p.get('orig_points') is not None else None),
+                'orig_fill_qimg': self._png_bytes_to_qimage(p.get('orig_fill_png')),
+                'orig_fill_bbox': (tuple(p['orig_fill_bbox'])
+                                   if p.get('orig_fill_bbox') is not None else None),
+                'image_zoom': float(p.get('image_zoom', 1.0)),
+                'source_points': ([(float(x), float(y)) for x, y in p['source_points']]
+                                  if p.get('source_points') is not None else None),
+                'group_id':  gid_map[old],
+            })
+            added += 1
+        self.selected_index = -1
+        self.update()
+        return (len(gid_map), added)
+
     # ── loaders ───────────────────────────────────────────────────────
     def load_csv(self, path: str) -> int:
         text = Path(path).read_text(encoding='utf-8')
@@ -2912,6 +3010,28 @@ class MosaicEditorWindow(QMainWindow):
         btn_save_array.clicked.connect(self.on_save_array)
         sb.addWidget(btn_save_array)
 
+        # Elements = layers whose ⇢ checkbox is ticked in the Layers list.
+        sb.addSpacing(8)
+        sb.addWidget(self._section_label("Elements (⇢ checked layers)"))
+        btn_erase_el = QPushButton("Erase Chosen Elements")
+        btn_erase_el.setToolTip(
+            "Delete every layer whose ⇢ checkbox is ticked "
+            "(and all its polygons). Ctrl+Z undoes.")
+        btn_erase_el.clicked.connect(self.on_erase_elements)
+        sb.addWidget(btn_erase_el)
+        btn_save_el = QPushButton("Save Elements As…")
+        btn_save_el.setToolTip(
+            "Save the ⇢-checked layers (polygons + image fills, at their "
+            "current positions) to a .mel file.")
+        btn_save_el.clicked.connect(self.on_save_elements)
+        sb.addWidget(btn_save_el)
+        btn_load_el = QPushButton("Load Elements…")
+        btn_load_el.setToolTip(
+            "Append the layers from a .mel file at their saved positions. "
+            "Ctrl+Z undoes.")
+        btn_load_el.clicked.connect(self.on_load_elements)
+        sb.addWidget(btn_load_el)
+
         sb.addSpacing(8)
         sb.addWidget(self._section_label("View"))
         btn_reset_view = QPushButton("Reset Zoom / Pan")
@@ -4438,6 +4558,72 @@ class MosaicEditorWindow(QMainWindow):
             f"({len(self.canvas.polygons)} polygon(s), "
             f"{len(self.canvas.groups)} layer(s))"
         )
+
+    # ── Elements (⇢-checked layers) ──────────────────────────────────
+    ELEMENTS_FILTER = "Mosaic Elements (*.mel);;All files (*.*)"
+
+    def _elements_dir(self) -> str:
+        d = Path(__file__).resolve().parent.parent / "output" / "elements"
+        d.mkdir(parents=True, exist_ok=True)
+        return str(d)
+
+    def on_erase_elements(self) -> None:
+        names = [g['name'] for g in self.canvas.groups if g.get('affected', True)]
+        if not names:
+            QMessageBox.information(self, "Erase Elements",
+                                    "No layer has its ⇢ checkbox ticked.")
+            return
+        shown = "\n".join(f"• {n}" for n in names[:15])
+        if len(names) > 15:
+            shown += f"\n… and {len(names) - 15} more"
+        if QMessageBox.question(
+                self, "Erase Elements",
+                f"Erase {len(names)} layer(s)?\n\n{shown}\n\n(Ctrl+Z to undo)",
+        ) != QMessageBox.Yes:
+            return
+        n_layers, n_polys = self.canvas.delete_chosen_groups()
+        self.layers_panel.rebuild()
+        self.statusBar().showMessage(
+            f"Erased {n_layers} layer(s), {n_polys} polygon(s).")
+
+    def on_save_elements(self) -> None:
+        names = [g['name'] for g in self.canvas.groups if g.get('affected', True)]
+        if not names:
+            QMessageBox.information(self, "Save Elements",
+                                    "No layer has its ⇢ checkbox ticked.")
+            return
+        default = Path(names[0]).stem if len(names) == 1 else "elements"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Elements As",
+            str(Path(self._elements_dir()) / f"{default}.mel"),
+            self.ELEMENTS_FILTER)
+        if not path:
+            return
+        if not path.lower().endswith(".mel"):
+            path += ".mel"
+        try:
+            n_layers, n_polys = self.canvas.save_elements(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Save Elements",
+                                 f"Failed to save: {type(e).__name__}: {e}")
+            return
+        self.statusBar().showMessage(
+            f"Saved {n_layers} layer(s), {n_polys} polygon(s) → {Path(path).name}")
+
+    def on_load_elements(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Elements", self._elements_dir(), self.ELEMENTS_FILTER)
+        if not path:
+            return
+        try:
+            n_layers, n_polys = self.canvas.load_elements(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Load Elements",
+                                 f"Failed to load: {type(e).__name__}: {e}")
+            return
+        self.layers_panel.rebuild()
+        self.statusBar().showMessage(
+            f"Loaded {n_layers} layer(s), {n_polys} polygon(s) from {Path(path).name}")
 
     def on_load_project(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

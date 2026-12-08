@@ -22,7 +22,7 @@ from PyQt5.QtWidgets import (
     QFrame, QLabel, QSpinBox, QPushButton, QScrollArea, QFileDialog,
     QCheckBox, QMessageBox, QInputDialog,
 )
-from PyQt5.QtCore import Qt, QRectF
+from PyQt5.QtCore import Qt, QRectF, QPointF
 from PyQt5.QtGui import (
     QPainter, QPen, QColor, QBrush, QPixmap, QImage,
 )
@@ -79,6 +79,9 @@ class ArrangerCanvas(QWidget):
         # When False, paintEvent skips the grid overlay entirely (both
         # the pre-tile and post-tile passes). Toggled from the sidebar.
         self.show_grid = True
+        # Yellow half-cell sub-grid — drawn whenever show_grid is on.
+        # Clicks place / move tiles on HALF-cell positions (x.5 allowed).
+        self._sub_grid_color = QColor(255, 210, 0)
 
         # Tile placement state.
         #   pending_tile: single tile armed for placement — clicking a
@@ -224,6 +227,8 @@ class ArrangerCanvas(QWidget):
         pen.setCosmetic(True)
         painter.setPen(pen)
 
+        self._draw_sub_grid(painter, cell, ox, oy, grid_w, grid_h, cols, rows)
+        painter.setPen(pen)
         if self.show_grid:
             # Vertical lines (cols + 1 of them, including outer borders).
             for i in range(cols + 1):
@@ -261,6 +266,7 @@ class ArrangerCanvas(QWidget):
         # The grid lines below have already been drawn UNDER the tiles.
         # Draw them again on top so the grid stays visible over the
         # dropped tiles too — nice for alignment.
+        self._draw_sub_grid(painter, cell, ox, oy, grid_w, grid_h, cols, rows)
         if self.show_grid:
             painter.setPen(pen)
             for i in range(cols + 1):
@@ -376,6 +382,22 @@ class ArrangerCanvas(QWidget):
         oy = (h - grid_h) / 2.0
         return cell, ox, oy, grid_w, grid_h
 
+    def _draw_sub_grid(self, painter, cell, ox, oy, grid_w, grid_h,
+                       cols, rows) -> None:
+        """Yellow lines through the MIDDLE of every cell (half-grid).
+        Shown whenever the pink grid is shown."""
+        if not self.show_grid:
+            return
+        pen = QPen(self._sub_grid_color, 1)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        for i in range(cols):
+            x = ox + (i + 0.5) * cell
+            painter.drawLine(QPointF(x, oy), QPointF(x, oy + grid_h))
+        for j in range(rows):
+            y = oy + (j + 0.5) * cell
+            painter.drawLine(QPointF(ox, y), QPointF(ox + grid_w, y))
+
     def _cell_from_screen(self, sx: int, sy: int):
         """Which grid cell (row, col) contains screen point (sx, sy)?
         Returns None when the point is outside the grid area."""
@@ -384,9 +406,11 @@ class ArrangerCanvas(QWidget):
         cell, ox, oy, grid_w, grid_h = self._grid_layout()
         if wx < ox or wx >= ox + grid_w: return None
         if wy < oy or wy >= oy + grid_h: return None
-        col = int((wx - ox) / cell)
-        row = int((wy - oy) / cell)
-        return (row, col)
+        fc = (wx - ox) / cell
+        fr = (wy - oy) / cell
+        # Half-grid: the tile's TOP-LEFT corner goes to the top-left of
+        # the yellow (half-box) square that was clicked.
+        return (_half(int(fr * 2) / 2.0), _half(int(fc * 2) / 2.0))
 
     # ── tile placement ────────────────────────────────────────────────
     def arm_tile(self, pixmap: QPixmap, corners_px, label: str = "",
