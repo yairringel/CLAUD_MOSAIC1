@@ -128,6 +128,12 @@ class ArrangerCanvas(QWidget):
         self._undo_stack: list[dict] = []
         self._UNDO_LIMIT = 200
 
+        # Overlap check results — list of {i, j, img: QImage (red where
+        # the two tiles' opaque pixels overlap), rect: QRectF in world
+        # (cell = 1) units, area: fraction of one grid box}. Drawn over
+        # the tiles until the next change / ESC.
+        self.overlap_marks: list[dict] = []
+
         # Widget needs keyboard focus for the ESC-to-release shortcut.
         self.setFocusPolicy(Qt.StrongFocus)
 
@@ -150,6 +156,7 @@ class ArrangerCanvas(QWidget):
     def push_undo(self) -> None:
         """Record the current committed state. Callers invoke this
         BEFORE a mutation they want to be undoable."""
+        self.overlap_marks = []          # arrangement changes → stale
         self._undo_stack.append(self._snapshot_state())
         if len(self._undo_stack) > self._UNDO_LIMIT:
             # Drop oldest frames rather than refuse new ones — stale
@@ -165,6 +172,7 @@ class ArrangerCanvas(QWidget):
         if not self._undo_stack:
             return False
         snap = self._undo_stack.pop()
+        self.overlap_marks = []
         self.placed_tiles = snap['tiles']
         self.selected_placed_index = int(snap['selected'])
         self.pending_tile  = None
@@ -263,6 +271,21 @@ class ArrangerCanvas(QWidget):
             sy = oy + sel['row'] * cell
             painter.drawRect(QRectF(sx, sy, cell, cell))
 
+        # ── Overlap marks (from Check Overlaps) ─────────────────────
+        for m in self.overlap_marks:
+            r = m['rect']
+            painter.drawImage(
+                QRectF(ox + r.x() * cell, oy + r.y() * cell,
+                       r.width() * cell, r.height() * cell),
+                m['img'])
+            mark_pen = QPen(QColor(255, 0, 0), 2)
+            mark_pen.setCosmetic(True)
+            painter.setPen(mark_pen)
+            painter.setBrush(Qt.NoBrush)
+            b = m['bbox']
+            painter.drawRect(QRectF(ox + b.x() * cell, oy + b.y() * cell,
+                                    b.width() * cell, b.height() * cell))
+
         # The grid lines below have already been drawn UNDER the tiles.
         # Draw them again on top so the grid stays visible over the
         # dropped tiles too — nice for alignment.
@@ -341,6 +364,109 @@ class ArrangerCanvas(QWidget):
                 pm,
                 QRectF(0, 0, pm.width(), pm.height()),
             )
+
+    # ── overlap check ─────────────────────────────────────────────────
+    def _tile_world_bbox(self, tile: dict) -> QRectF:
+        """World bbox (cell = 1, origin = grid top-left) of everything
+        _paint_placed_tile draws for this tile, rotation included."""
+        pm = tile['pixmap']
+        cp = tile.get('corners_px')
+        if cp and len(cp) >= 4:
+            tlx, tly = cp[0]
+            bw = max(1.0, cp[1][0] - tlx)
+            bh = max(1.0, cp[3][1] - tly)
+        else:
+            tlx, tly = 0.0, 0.0
+            bw = max(1.0, float(pm.width()))
+            bh = max(1.0, float(pm.height()))
+        x0 = tile['col'] - tlx / bw
+        y0 = tile['row'] - tly / bh
+        x1 = x0 + pm.width() / bw
+        y1 = y0 + pm.height() / bh
+        rot = int(tile.get('rotation', 0)) % 360
+        if rot:
+            # Rotate the rect about the cell centre (Qt: y down, +deg
+            # = clockwise → (dx, dy) → (-dy, dx) per 90°).
+            cx = tile['col'] + 0.5; cy = tile['row'] + 0.5
+            hx = (x1 - x0) / 2.0; hy = (y1 - y0) / 2.0
+            mx = (x0 + x1) / 2.0 - cx; my = (y0 + y1) / 2.0 - cy
+            for _ in range(rot // 90):
+                mx, my = -my, mx
+                hx, hy = hy, hx
+            x0, x1 = cx + mx - hx, cx + mx + hx
+            y0, y1 = cy + my - hy, cy + my + hy
+        return QRectF(x0, y0, x1 - x0, y1 - y0)
+
+    def _tile_mask(self, tile: dict, res: int):
+        """Rasterise one tile's opaque pixels at `res` px per grid box.
+        Returns (mask bool array, px0, py0) — the mask's top-left in
+        the shared global pixel grid (world * res)."""
+        bb = self._tile_world_bbox(tile)
+        px0 = int(np.floor(bb.left() * res)) - 1
+        py0 = int(np.floor(bb.top() * res)) - 1
+        px1 = int(np.ceil(bb.right() * res)) + 1
+        py1 = int(np.ceil(bb.bottom() * res)) + 1
+        w = max(1, px1 - px0); h = max(1, py1 - py0)
+        img = QImage(w, h, QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.translate(-px0, -py0)
+        p.scale(res, res)
+        self._paint_placed_tile(p, tile, 1.0, 0.0, 0.0)
+        p.end()
+        ptr = img.constBits(); ptr.setsize(img.byteCount())
+        arr = np.frombuffer(ptr, np.uint8).reshape(h, img.bytesPerLine())
+        alpha = arr[:, 3:w * 4:4]          # ARGB32 little-endian → BGRA
+        return alpha >= 128, px0, py0
+
+    def check_overlaps(self, res: int = 200, min_px: int = 4) -> list:
+        """Find every pair of placed tiles whose OPAQUE pixels overlap
+        (white background is transparent, so only real artwork
+        counts). `res` = raster resolution in px per grid box; overlaps
+        smaller than `min_px` pixels are ignored as edge noise.
+        Fills self.overlap_marks and returns them."""
+        self.overlap_marks = []
+        tiles = [t for t in self.placed_tiles
+                 if t.get('pixmap') is not None and not t['pixmap'].isNull()]
+        idx_of = {id(t): k for k, t in enumerate(self.placed_tiles)}
+        masks = [self._tile_mask(t, res) for t in tiles]
+        for a in range(len(tiles)):
+            ma, ax, ay = masks[a]
+            ah, aw = ma.shape
+            for b in range(a + 1, len(tiles)):
+                mb, bx, by = masks[b]
+                bh, bw = mb.shape
+                x0 = max(ax, bx); y0 = max(ay, by)
+                x1 = min(ax + aw, bx + bw); y1 = min(ay + ah, by + bh)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                ov = (ma[y0 - ay:y1 - ay, x0 - ax:x1 - ax]
+                      & mb[y0 - by:y1 - by, x0 - bx:x1 - bx])
+                n = int(ov.sum())
+                if n < min_px:
+                    continue
+                ys, xs = np.nonzero(ov)
+                rgba = np.zeros(ov.shape + (4,), np.uint8)
+                rgba[ov] = (255, 0, 0, 200)
+                rgba = np.ascontiguousarray(rgba)
+                qimg = QImage(rgba.data, rgba.shape[1], rgba.shape[0],
+                              rgba.shape[1] * 4,
+                              QImage.Format_RGBA8888).copy()
+                self.overlap_marks.append({
+                    'i': idx_of[id(tiles[a])],
+                    'j': idx_of[id(tiles[b])],
+                    'img': qimg,
+                    'rect': QRectF(x0 / res, y0 / res,
+                                   (x1 - x0) / res, (y1 - y0) / res),
+                    'bbox': QRectF((x0 + xs.min()) / res,
+                                   (y0 + ys.min()) / res,
+                                   (xs.max() - xs.min() + 1) / res,
+                                   (ys.max() - ys.min() + 1) / res),
+                    'area': n / float(res * res),
+                })
+        self.update()
+        return self.overlap_marks
 
     # ── mouse wheel: zoom around cursor ───────────────────────────────
     def wheelEvent(self, ev):
@@ -567,6 +693,9 @@ class ArrangerCanvas(QWidget):
             self._export_stage = None
             self._export_tl = None
             self._export_callback = None
+            if self.overlap_marks:
+                self.overlap_marks = []
+                changed = True
             self.setCursor(Qt.ArrowCursor)
             if changed:
                 self.update()
@@ -884,6 +1013,17 @@ class SidePanel(QFrame):
             lambda on: setattr(self.canvas, 'click_move_enabled', bool(on)))
         layout.addWidget(self.click_move_chk)
 
+        # ── Check section ─────────────────────────────────────────────
+        layout.addWidget(self._section_label("Check"))
+        self.overlap_btn = QPushButton("Check Overlaps")
+        self.overlap_btn.setToolTip(
+            "Find placed tiles whose images overlap (white background "
+            "ignored). Overlaps are painted red and listed.\n"
+            "Marks clear on Esc or the next change."
+        )
+        self.overlap_btn.clicked.connect(self._on_check_overlaps)
+        layout.addWidget(self.overlap_btn)
+
         layout.addStretch(1)
 
     # ── helpers ───────────────────────────────────────────────────────
@@ -898,6 +1038,40 @@ class SidePanel(QFrame):
             self.cols_spin.value(),
             self.rows_spin.value(),
         )
+
+    def _on_check_overlaps(self) -> None:
+        c = self.canvas
+        if len(c.placed_tiles) < 2:
+            QMessageBox.information(self, "Check Overlaps",
+                                    "Place at least two tiles first.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            marks = c.check_overlaps()
+        finally:
+            QApplication.restoreOverrideCursor()
+        c.setFocus(Qt.OtherFocusReason)
+        if not marks:
+            QMessageBox.information(
+                self, "Check Overlaps",
+                f"No overlaps between {len(c.placed_tiles)} placed tiles.")
+            return
+
+        def _desc(k: int) -> str:
+            t = c.placed_tiles[k]
+            name = t.get('label') or (Path(t['source_path']).name
+                                      if t.get('source_path') else f"#{k}")
+            return f"{name} (r{t['row']}, c{t['col']})"
+
+        lines = [f"• {_desc(m['i'])}  ×  {_desc(m['j'])}  —  "
+                 f"{m['area'] * 100:.2f}% of a box" for m in marks]
+        shown = lines[:40]
+        if len(lines) > 40:
+            shown.append(f"… and {len(lines) - 40} more")
+        QMessageBox.warning(
+            self, "Check Overlaps",
+            f"{len(marks)} overlapping pair(s) found (marked red):\n\n"
+            + "\n".join(shown))
 
     def _on_undo(self) -> None:
         """Button click → canvas.undo(). Pulls focus back to the canvas

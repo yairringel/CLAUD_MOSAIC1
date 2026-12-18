@@ -13,21 +13,16 @@ from PyQt5.QtGui import (
     QBrush, QColor, QCursor, QFont, QImage, QKeySequence, QPainter,
     QPainterPath, QPen, QPixmap, QPolygonF,
 )
-from PyQt5.QtCore import Qt, QPoint, QPointF, QEvent, pyqtSignal, QRectF
+from PyQt5.QtCore import Qt, QPoint, QPointF, QEvent, pyqtSignal, QRectF, QTimer
 
 class ImageCanvas(QWidget):
     selection_changed = pyqtSignal(int) # Emits index of selected polygon, or -1
-    polygon_sampled  = pyqtSignal(int)  # Emits the just-sampled polygon index
-    polygon_pasted   = pyqtSignal(int)  # Emits the just-pasted target polygon index
-    copy_mode_ended  = pyqtSignal()     # Copy Polygon mode exited (Esc); button un-toggles
 
     def __init__(self):
         super().__init__()
         self.image = None  # QImage
         self.cv_image = None # numpy array (RGB)
         self.display_image = None # numpy array (RGB) with effects applied
-        self.points = []
-        self.selecting_mode = False
         self.scale_factor = 1.0
         self.scroll_area = None
         self.target_width = 300
@@ -40,16 +35,9 @@ class ImageCanvas(QWidget):
         # Indices of polygons flagged as overlapping by Find Overlaps. Drawn
         # in red until the button is re-clicked.
         self.overlapping_indices: set[int] = set()
-        # Fill-polygon multi-select mode: click polygons to toggle into the
-        # selection; on exit, MainWindow computes a new polygon filling the
-        # gap region between them.
-        self.fill_mode: bool = False
-        self.fill_selection: set[int] = set()
         self.image_tilt = 0  # Tilt angle for the entire image (horizontal)
         self.vertical_tilt = 0  # Tilt angle for vertical middle axis
         self.global_sharpness = 0  # Sharpness applied to entire image
-        self.stretch_drag_start = None  # Starting point for stretch rectangle drag
-        self.stretch_drag_current = None  # Current point during stretch rectangle drag
         self.show_grid = False  # Whether to display grid
         # Grid cell WIDTH as a percentage of the image's width. Previously this
         # percentage was applied to the smaller image dimension and cells were
@@ -80,40 +68,9 @@ class ImageCanvas(QWidget):
         # polygons, circles) still draw on top as usual.
         self.show_background_image = True
 
-        # Copy Polygon workflow — a single stateful two-click gesture:
-        #   1st click → source polygon (sample_polygon_mode fires)
-        #   2nd click → target polygon (paste_polygon_mode fires, warp)
-        # copy_polygon_workflow=True glues the two together so the sample
-        # step auto-transitions into the paste step on the SAME arming
-        # (mousePressEvent handles the switch). Set from the sidebar's
-        # "Copy Polygon" button; cleared on paste completion or Esc.
-        # sampled_polygon_index remembers the source across clicks.
-        # polygon_fill_images: dict of {target_polygon_index: QImage RGBA}.
-        # Each warped patch is stretched from the source polygon's bbox
-        # (cv2.resize) into the target polygon's bbox, alpha-masked to
-        # the target polygon shape, and painted in paintEvent under a
-        # QPainterPath clip so it only appears inside the polygon.
-        self.sample_polygon_mode = False
-        self.paste_polygon_mode = False
-        self.copy_polygon_workflow = False
-        self.sampled_polygon_index = None
+        # polygon_fill_images: {polygon_index: QImage RGBA} — per-polygon
+        # image patches (Scale Polygons Image), clipped to the polygon.
         self.polygon_fill_images = {}
-        # Captured at sample time — the ACTUAL contents of the source
-        # polygon (masked to its shape, not just its bbox). Reused by
-        # the paste step so we stretch only the polygon's interior,
-        # not the surrounding pixels.
-        self._sampled_rgb = None       # (H, W, 3) uint8, RGB
-        self._sampled_alpha = None     # (H, W)    uint8, 255 inside polygon
-        # Colored cursors so the user can tell which phase of the Copy
-        # Polygon workflow they're in: GREEN cross = pick the SOURCE,
-        # RED cross = pick the TARGET. They cycle back to GREEN after
-        # each paste so multiple copies can be made without unpressing.
-        self._cursor_source_phase = self._make_colored_cross_cursor(
-            QColor(0, 200, 0),
-        )
-        self._cursor_target_phase = self._make_colored_cross_cursor(
-            QColor(220, 30, 30),
-        )
         # Circles: each entry is [cx, cy, radius]
         self.circles = []
         self.drawing_circle = False
@@ -141,20 +98,13 @@ class ImageCanvas(QWidget):
     def set_eraser_mode(self, on: bool) -> None:
         """Toggle the eraser tool. ON turns the cursor into a cross and
         starts drawing the live erase circle; OFF restores the arrow
-        cursor. Entering eraser mode exits every other interactive mode
-        (stretch / draw polygon / draw circle / fill / sample-paste /
-        copy workflow) so the LMB has a single, unambiguous meaning
-        while the user is erasing."""
+        cursor. Entering eraser mode exits polygon / circle drawing
+        so the LMB has a single, unambiguous meaning while erasing."""
         self.eraser_mode = bool(on)
         if self.eraser_mode:
             # Exit any mode that would also claim LMB.
-            self.selecting_mode        = False
             self.drawing_polygon       = False
             self.drawing_circle        = False
-            self.fill_mode             = False
-            self.sample_polygon_mode   = False
-            self.paste_polygon_mode    = False
-            self.copy_polygon_workflow = False
             self.setCursor(Qt.CrossCursor)
             self.setMouseTracking(True)
         else:
@@ -259,7 +209,6 @@ class ImageCanvas(QWidget):
             self.display_image = self.cv_image.copy()
             self.scale_factor = 1.0
             self.current_polygon = []
-            self.selecting_mode = False
             self.drawing_polygon = False
             self.drawing_circle = False
             self.selected_circle_index = None
@@ -364,26 +313,11 @@ class ImageCanvas(QWidget):
 
         self.update_image_from_cv()
 
-    def start_stretch_selection(self):
-        if self.image is None:
-            QMessageBox.warning(self, "Warning", "Please load an image first.")
-            return
-        self.selecting_mode = True
-        self.drawing_polygon = False
-        self.drawing_circle = False
-        self.circle_drag_start = None
-        self.circle_drag_current = None
-        self.points = []
-        self.stretch_drag_start = None
-        self.stretch_drag_current = None
-        self.update()
-
     def start_polygon_drawing(self):
         if self.image is None:
             QMessageBox.warning(self, "Warning", "Please load an image first.")
             return False
         self.drawing_polygon = True
-        self.selecting_mode = False
         self.drawing_circle = False
         self.circle_drag_start = None
         self.circle_drag_current = None
@@ -402,7 +336,6 @@ class ImageCanvas(QWidget):
             return False
         self.drawing_circle = True
         self.drawing_polygon = False
-        self.selecting_mode = False
         self.circle_drag_start = None
         self.circle_drag_current = None
         self.update()
@@ -436,78 +369,9 @@ class ImageCanvas(QWidget):
             img_y = (pos.y() - label_offset * self.scale_factor) / self.scale_factor
             
             # Ensure point is within image bounds (allow slightly outside for editing handles)
-            if 0 <= img_x < self.image.width() and 0 <= img_y < self.image.height() or (not self.selecting_mode and not self.drawing_polygon and not self.drawing_circle):
+            if 0 <= img_x < self.image.width() and 0 <= img_y < self.image.height() or (not self.drawing_polygon and not self.drawing_circle):
 
-                # Polygon-sampling modes win over every other click:
-                # one left-click either records the source polygon
-                # (sample) or performs the warp+paste into the clicked
-                # target polygon (paste). Both auto-exit after one hit.
-                # `img_x` / `img_y` are in GRID / canvas coords — the
-                # same coord system polygons are stored in — so a
-                # standard point-in-polygon test works directly.
-                if (self.sample_polygon_mode
-                        and event.button() == Qt.LeftButton):
-                    idx = self._find_polygon_at(img_x, img_y)
-                    if idx is None:
-                        # Missed — stay in sample phase (green cross)
-                        # so accidental clicks don't drop us out.
-                        return
-                    self.sampled_polygon_index = idx
-                    # Capture the polygon interior NOW so the sidebar
-                    # preview shows exactly what will be pasted.
-                    result = self._capture_source_patch(idx)
-                    if result is not None:
-                        self._sampled_rgb, self._sampled_alpha = result
-                    else:
-                        self._sampled_rgb = None
-                        self._sampled_alpha = None
-                    self.polygon_sampled.emit(idx)
-                    self.sample_polygon_mode = False
-                    # Inside the Copy Polygon toggle-workflow, advance
-                    # to the target phase (RED cross) — no button press
-                    # needed. Otherwise (one-shot sample) exit the mode.
-                    if self.copy_polygon_workflow:
-                        self.paste_polygon_mode = True
-                        self.setCursor(self._cursor_target_phase)
-                    else:
-                        self.setCursor(Qt.ArrowCursor)
-                    self.update()
-                    return
-                if (self.paste_polygon_mode
-                        and event.button() == Qt.LeftButton):
-                    tgt = self._find_polygon_at(img_x, img_y)
-                    if tgt is None:
-                        # Missed — stay in paste phase (red cross).
-                        return
-                    self._warp_sampled_to_target(tgt)
-                    self.polygon_pasted.emit(tgt)
-                    self.paste_polygon_mode = False
-                    # Inside the Copy Polygon toggle-workflow, LOOP back
-                    # to the source phase (GREEN cross) so the user can
-                    # keep making copies. Outside the toggle-workflow,
-                    # exit to the arrow cursor.
-                    if self.copy_polygon_workflow:
-                        self.sample_polygon_mode = True
-                        self.setCursor(self._cursor_source_phase)
-                    else:
-                        self.setCursor(Qt.ArrowCursor)
-                    self.update()
-                    return
-
-                if self.fill_mode:
-                    # Toggle the clicked polygon's membership in the fill
-                    # selection. Only left-clicks count; right-click is a
-                    # no-op in this mode.
-                    if event.button() == Qt.LeftButton:
-                        self.handle_fill_click(img_x, img_y)
-
-                elif self.selecting_mode:
-                    # Start rectangle drag
-                    self.stretch_drag_start = (img_x, img_y)
-                    self.stretch_drag_current = (img_x, img_y)
-                    self.update()
-
-                elif self.drawing_circle:
+                if self.drawing_circle:
                     # Left-click begins a new circle drag
                     if event.button() == Qt.LeftButton:
                         self.circle_drag_start = (img_x, img_y)
@@ -530,22 +394,6 @@ class ImageCanvas(QWidget):
                 else:
                     # Edit mode
                     self.handle_edit_click(img_x, img_y)
-
-    def handle_fill_click(self, img_x, img_y):
-        """In fill mode: left-click on a polygon toggles its membership in
-        the fill_selection set. Clicking empty space does nothing (so users
-        can re-click to deselect without losing the rest of the group)."""
-        for p_idx, poly in enumerate(self.polygons):
-            if len(poly) < 3:
-                continue
-            pts_np = np.array(poly, dtype=np.int32)
-            if cv2.pointPolygonTest(pts_np, (img_x, img_y), False) >= 0:
-                if p_idx in self.fill_selection:
-                    self.fill_selection.discard(p_idx)
-                else:
-                    self.fill_selection.add(p_idx)
-                self.update()
-                return
 
     def handle_edit_click(self, img_x, img_y):
         hit_radius = 10 / self.scale_factor
@@ -635,27 +483,7 @@ class ImageCanvas(QWidget):
                 self._erase_polygons_under(img_x, img_y)
             self.update()
             return
-        if self.selecting_mode and self.stretch_drag_start is not None:
-            # Update current drag position for stretch rectangle
-            pos = event.pos()
-            label_offset = 30
-            img_x = (pos.x() - label_offset * self.scale_factor) / self.scale_factor
-            img_y = (pos.y() - label_offset * self.scale_factor) / self.scale_factor
-            
-            # Constrain to square
-            start_x, start_y = self.stretch_drag_start
-            dx = img_x - start_x
-            dy = img_y - start_y
-            
-            # Use the larger dimension to create a square
-            size = max(abs(dx), abs(dy))
-            # Maintain direction
-            square_x = start_x + (size if dx >= 0 else -size)
-            square_y = start_y + (size if dy >= 0 else -size)
-            
-            self.stretch_drag_current = (square_x, square_y)
-            self.update()
-        elif self.drawing_circle and self.circle_drag_start is not None:
+        if self.drawing_circle and self.circle_drag_start is not None:
             # Live preview while drawing a new circle
             pos = event.pos()
             label_offset = 30
@@ -700,29 +528,7 @@ class ImageCanvas(QWidget):
         if self.eraser_mode and self._eraser_pressed:
             self._eraser_pressed = False
             return
-        if self.selecting_mode and self.stretch_drag_start is not None and self.stretch_drag_current is not None:
-            # Convert rectangle to 4 points and perform stretch
-            x1, y1 = self.stretch_drag_start
-            x2, y2 = self.stretch_drag_current
-            
-            # Create 4 corner points from the rectangle
-            self.points = [
-                (min(x1, x2), min(y1, y2)),  # top-left
-                (max(x1, x2), min(y1, y2)),  # top-right
-                (max(x1, x2), max(y1, y2)),  # bottom-right
-                (min(x1, x2), max(y1, y2))   # bottom-left
-            ]
-            
-            # Only perform stretch if rectangle has some size
-            if abs(x2 - x1) > 5 and abs(y2 - y1) > 5:
-                self.perform_stretch()
-            
-            # Reset stretch mode
-            self.selecting_mode = False
-            self.stretch_drag_start = None
-            self.stretch_drag_current = None
-            self.update()
-        elif self.drawing_circle and self.circle_drag_start is not None:
+        if self.drawing_circle and self.circle_drag_start is not None:
             # Commit the new circle
             cx, cy = self.circle_drag_start
             mx, my = self.circle_drag_current if self.circle_drag_current else self.circle_drag_start
@@ -739,18 +545,6 @@ class ImageCanvas(QWidget):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
-            # Exit either polygon-sampling mode if the user changes their mind.
-            was_in_copy = (self.sample_polygon_mode
-                           or self.paste_polygon_mode
-                           or self.copy_polygon_workflow)
-            if was_in_copy:
-                self.sample_polygon_mode = False
-                self.paste_polygon_mode = False
-                self.copy_polygon_workflow = False
-                self.setCursor(Qt.ArrowCursor)
-                # Tell the main window to un-toggle the Copy Polygon
-                # button so its checked state matches reality.
-                self.copy_mode_ended.emit()
             self.selected_polygon_index = None
             self.selected_circle_index = None
             self.dragging_point_index = None
@@ -769,12 +563,6 @@ class ImageCanvas(QWidget):
                     for i, im in self.polygon_fill_images.items()
                     if i != deleted_idx
                 }
-                # If the deleted polygon was the sampled source, invalidate.
-                if self.sampled_polygon_index == deleted_idx:
-                    self.sampled_polygon_index = None
-                elif (self.sampled_polygon_index is not None
-                      and self.sampled_polygon_index > deleted_idx):
-                    self.sampled_polygon_index -= 1
                 self.selected_polygon_index = None
                 self.dragging_point_index = None
                 self.selection_changed.emit(-1)
@@ -784,335 +572,6 @@ class ImageCanvas(QWidget):
                 self.circles.pop(self.selected_circle_index)
                 self.selected_circle_index = None
                 self.update()
-
-    @staticmethod
-    def _make_colored_cross_cursor(color: QColor) -> QCursor:
-        """Build a 32-px cross cursor in the given colour with a white
-        outline so it stays visible on any background. Hotspot is the
-        centre pixel."""
-        pix = QPixmap(32, 32)
-        pix.fill(Qt.transparent)
-        p = QPainter(pix)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        # White outline first (thicker).
-        p.setPen(QPen(QColor(255, 255, 255), 4))
-        p.drawLine(16, 2, 16, 30)
-        p.drawLine(2, 16, 30, 16)
-        # Coloured cross on top.
-        p.setPen(QPen(color, 2))
-        p.drawLine(16, 2, 16, 30)
-        p.drawLine(2, 16, 30, 16)
-        p.end()
-        return QCursor(pix, 16, 16)
-
-    @staticmethod
-    def _point_in_polygon(x, y, poly):
-        """Ray-casting point-in-polygon test. poly is a list of (x, y)
-        tuples in the same coord system as (x, y)."""
-        n = len(poly)
-        if n < 3:
-            return False
-        inside = False
-        j = n - 1
-        for i in range(n):
-            xi, yi = poly[i]
-            xj, yj = poly[j]
-            if ((yi > y) != (yj > y)) and (
-                x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi
-            ):
-                inside = not inside
-            j = i
-        return inside
-
-    def _find_polygon_at(self, x, y):
-        """Return the index of the topmost polygon containing (x, y) in
-        grid / canvas coords, or None. Iterates in reverse so recently-
-        drawn polygons are picked first (matches typical Z-order)."""
-        for i in range(len(self.polygons) - 1, -1, -1):
-            if self._point_in_polygon(x, y, self.polygons[i]):
-                return i
-        return None
-
-    def _capture_source_patch(self, src_idx):
-        """Extract the SOURCE polygon's interior from cv_image. Returns
-        (rgb, alpha) numpy arrays where alpha is 255 inside the polygon
-        shape (and 0 in the bbox area outside the polygon), or None on
-        failure. The RGB pixels outside the polygon are still present in
-        the array but are masked out via alpha — later resize passes
-        stretch both channels together so the polygon-shape stays the
-        actual source area, not its enclosing rectangle."""
-        if (self.cv_image is None
-                or not (0 <= src_idx < len(self.polygons))):
-            return None
-        src_poly = self.polygons[src_idx]
-        if len(src_poly) < 3:
-            return None
-        h_img, w_img = self.cv_image.shape[:2]
-        # Grid → image coords: subtract grid_offset (image sits at
-        # canvas position (grid_offset_x, grid_offset_y)). Clamp to
-        # image bounds.
-        src_ipx = [p[0] - self.grid_offset_x for p in src_poly]
-        src_ipy = [p[1] - self.grid_offset_y for p in src_poly]
-        sx1 = max(0, int(round(min(src_ipx))))
-        sy1 = max(0, int(round(min(src_ipy))))
-        sx2 = min(w_img, int(round(max(src_ipx)) + 1))
-        sy2 = min(h_img, int(round(max(src_ipy)) + 1))
-        if sx2 <= sx1 or sy2 <= sy1:
-            return None
-        src_rgb = self.cv_image[sy1:sy2, sx1:sx2].copy()
-        src_h, src_w = src_rgb.shape[:2]
-        # Source polygon alpha in source-bbox-local coords.
-        src_alpha = np.zeros((src_h, src_w), dtype=np.uint8)
-        src_local = np.array(
-            [[int(round(p[0] - self.grid_offset_x - sx1)),
-              int(round(p[1] - self.grid_offset_y - sy1))]
-             for p in src_poly],
-            dtype=np.int32,
-        )
-        cv2.fillPoly(src_alpha, [src_local], 255)
-        return src_rgb, src_alpha
-
-    @staticmethod
-    def _resample_polygon_boundary(pts, n):
-        """Resample a polygon boundary to n points equally spaced by
-        arc length (starting at vertex 0, not including the closing
-        vertex). Returns an (n, 2) float32 array."""
-        pts = np.asarray(pts, dtype=np.float32)
-        if len(pts) < 3:
-            return pts
-        # Segment lengths, closing the loop back to pts[0].
-        loop = np.vstack([pts, pts[:1]])
-        seg_diffs = np.diff(loop, axis=0)
-        seg_lens = np.linalg.norm(seg_diffs, axis=1)
-        cum_lens = np.concatenate([[0.0], np.cumsum(seg_lens)])
-        total = cum_lens[-1]
-        if total <= 0:
-            return pts
-        target_lens = np.linspace(0.0, total, n, endpoint=False)
-        out = np.zeros((n, 2), dtype=np.float32)
-        for i, t in enumerate(target_lens):
-            seg_i = int(np.searchsorted(cum_lens, t, side="right") - 1)
-            seg_i = max(0, min(len(seg_lens) - 1, seg_i))
-            seg_len = max(float(seg_lens[seg_i]), 1e-6)
-            frac = (t - cum_lens[seg_i]) / seg_len
-            p0 = pts[seg_i]
-            p1 = pts[(seg_i + 1) % len(pts)]
-            out[i] = p0 + frac * (p1 - p0)
-        return out
-
-    def _warp_sampled_to_target(self, target_idx):
-        """Piecewise-affine warp from the SOURCE polygon shape to the
-        TARGET polygon shape. Both boundaries are resampled to the same
-        number of points, fan-triangulated from the centroid, and every
-        triangle is warped with cv2.getAffineTransform + cv2.warpAffine.
-
-        This is what makes the target polygon FILL completely: each
-        target-triangle receives its matching source-triangle content,
-        stretched non-linearly, so the source polygon's boundary maps
-        exactly to the target polygon's boundary regardless of shape
-        differences. A simple bbox-to-bbox resize can't achieve this —
-        it leaves gaps where the source polygon didn't cover its own
-        bbox, or bleeds surrounding pixels through them."""
-        if (self.sampled_polygon_index is None
-                or not (0 <= self.sampled_polygon_index < len(self.polygons))
-                or not (0 <= target_idx < len(self.polygons))
-                or self.cv_image is None):
-            return
-        src_poly_grid = self.polygons[self.sampled_polygon_index]
-        tgt_poly_grid = self.polygons[target_idx]
-        if len(src_poly_grid) < 3 or len(tgt_poly_grid) < 3:
-            return
-
-        # Source polygon in IMAGE-pixel coords (subtract grid_offset).
-        src_pts_img = np.array(
-            [(p[0] - self.grid_offset_x,
-              p[1] - self.grid_offset_y) for p in src_poly_grid],
-            dtype=np.float32,
-        )
-        # Target polygon bbox and target-bbox-local coords.
-        tgt_pts = np.array(tgt_poly_grid, dtype=np.float32)
-        tx1 = float(tgt_pts[:, 0].min())
-        ty1 = float(tgt_pts[:, 1].min())
-        tx2 = float(tgt_pts[:, 0].max())
-        ty2 = float(tgt_pts[:, 1].max())
-        tw = max(1, int(round(tx2 - tx1)))
-        th = max(1, int(round(ty2 - ty1)))
-        tgt_pts_local = tgt_pts - np.array([tx1, ty1], dtype=np.float32)
-
-        # Resample both boundaries to the SAME number of points so we
-        # have one-to-one correspondence for the triangulation. N=32 is
-        # a good balance: fine enough to reproduce curved boundaries
-        # smoothly, coarse enough to keep the warp fast.
-        N = 32
-        src_boundary = self._resample_polygon_boundary(src_pts_img, N)
-        tgt_boundary = self._resample_polygon_boundary(tgt_pts_local, N)
-        src_center = src_pts_img.mean(axis=0)
-        tgt_center = tgt_pts_local.mean(axis=0)
-
-        # Output accumulators.
-        warped_rgb = np.zeros((th, tw, 3), dtype=np.uint8)
-        warped_alpha = np.zeros((th, tw), dtype=np.uint8)
-
-        # Fan triangulation from centroid: N triangles (centroid,
-        # boundary_i, boundary_{i+1}). For each pair we compute an
-        # affine that maps the source triangle onto the target
-        # triangle, warp the whole cv_image with it, and stamp the
-        # result into the target-triangle region.
-        for i in range(N):
-            j = (i + 1) % N
-            src_tri = np.array(
-                [src_center, src_boundary[i], src_boundary[j]],
-                dtype=np.float32,
-            )
-            tgt_tri = np.array(
-                [tgt_center, tgt_boundary[i], tgt_boundary[j]],
-                dtype=np.float32,
-            )
-            # Skip degenerate (near-zero-area) triangles — they'd make
-            # the affine solve unstable.
-            v1 = tgt_tri[1] - tgt_tri[0]
-            v2 = tgt_tri[2] - tgt_tri[0]
-            if abs(v1[0] * v2[1] - v1[1] * v2[0]) < 1e-3:
-                continue
-
-            M = cv2.getAffineTransform(src_tri, tgt_tri)
-            warped_full = cv2.warpAffine(
-                self.cv_image, M, (tw, th),
-                flags=cv2.INTER_LANCZOS4,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=(0, 0, 0),
-            )
-
-            # Only the target triangle receives its warped source
-            # content — other regions of `warped_full` are ignored.
-            tri_mask = np.zeros((th, tw), dtype=np.uint8)
-            cv2.fillConvexPoly(
-                tri_mask,
-                np.round(tgt_tri).astype(np.int32), 255,
-            )
-            sel = tri_mask > 0
-            warped_rgb[sel] = warped_full[sel]
-            warped_alpha[sel] = 255
-
-        warped_rgba = np.ascontiguousarray(
-            np.dstack([warped_rgb, warped_alpha]),
-        )
-
-        # BAKE INTO BACKGROUND (not stored as polygon fill):
-        # Enlarge the warped patch by 20% around its centre so it bleeds
-        # slightly beyond the target polygon's boundary, then alpha-blend
-        # into cv_image directly. The polygon itself stays "empty" in
-        # polygon_fill_images — its outline still renders on top of the
-        # pasted background content but no polygon-fill patch is stored.
-        self.polygon_fill_images.pop(target_idx, None)
-        self._paste_warped_onto_background(
-            warped_rgba, tx1, ty1, tw, th, scale=1.20,
-        )
-        self.update()
-
-    def _paste_warped_onto_background(
-        self, warped_rgba, tx1, ty1, tw, th, scale=1.20,
-    ):
-        """Enlarge `warped_rgba` uniformly by `scale` around its own
-        centre (which equals the target polygon's bounding-box centre),
-        then alpha-blend it into cv_image at the corresponding image-
-        pixel position. Triggers apply_effects + update_image_from_cv
-        so the change appears immediately on the canvas.
-
-        The 20% enlargement makes the pasted content bleed just past
-        the target polygon edge, so subsequent Copy Polygons into
-        neighbouring polygons overlap cleanly instead of leaving seams
-        at every tile boundary."""
-        if self.cv_image is None:
-            return
-        ew = max(1, int(round(tw * scale)))
-        eh = max(1, int(round(th * scale)))
-        enlarged = cv2.resize(
-            warped_rgba, (ew, eh), interpolation=cv2.INTER_LANCZOS4,
-        )
-
-        # Target bbox centre in IMAGE-pixel coords (subtract grid_offset
-        # because cv_image is indexed in image pixels while tx1/ty1 are
-        # in grid coords).
-        img_cx = (tx1 + tw / 2.0) - self.grid_offset_x
-        img_cy = (ty1 + th / 2.0) - self.grid_offset_y
-
-        # Top-left of the enlarged patch in image pixels — centred on
-        # the target's bbox centre, so growing by 15% expands equally
-        # on all four sides.
-        px = int(round(img_cx - ew / 2.0))
-        py = int(round(img_cy - eh / 2.0))
-
-        # Clamp to image bounds; skip entirely if fully off-image.
-        h_img, w_img = self.cv_image.shape[:2]
-        x1 = max(0, px); y1 = max(0, py)
-        x2 = min(w_img, px + ew); y2 = min(h_img, py + eh)
-        if x2 <= x1 or y2 <= y1:
-            return
-
-        # Local slice of the enlarged patch that lands inside the image.
-        lx1 = x1 - px; ly1 = y1 - py
-        lx2 = lx1 + (x2 - x1); ly2 = ly1 + (y2 - y1)
-        patch = enlarged[ly1:ly2, lx1:lx2]  # (h, w, 4) uint8 RGBA
-
-        # Standard alpha blend into cv_image (RGB, uint8).
-        patch_rgb = patch[:, :, :3].astype(np.float32)
-        alpha = patch[:, :, 3:4].astype(np.float32) / 255.0
-        bg_region = self.cv_image[y1:y2, x1:x2].astype(np.float32)
-        blended = bg_region * (1.0 - alpha) + patch_rgb * alpha
-        self.cv_image[y1:y2, x1:x2] = np.clip(
-            blended, 0, 255,
-        ).astype(np.uint8)
-
-        # Refresh display + QImage so the new pixels show on the canvas.
-        # apply_effects rebuilds display_image (applying any tilts) and
-        # update_image_from_cv rebuilds the QImage that paintEvent draws.
-        self.apply_effects()
-
-    def perform_stretch(self):
-        if len(self.points) != 4:
-            return
-
-        pts = np.array(self.points, dtype="float32")
-        
-        # Sort points to order: top-left, top-right, bottom-right, bottom-left
-        rect = np.zeros((4, 2), dtype="float32")
-        
-        # Top-left will have the smallest sum, bottom-right will have the largest sum
-        s = pts.sum(axis=1)
-        rect[0] = pts[np.argmin(s)]
-        rect[2] = pts[np.argmax(s)]
-        
-        # Top-right will have the smallest difference, bottom-left will have the largest difference
-        diff = np.diff(pts, axis=1)
-        rect[1] = pts[np.argmin(diff)]
-        rect[3] = pts[np.argmax(diff)]
-        
-        # Destination points for target resolution
-        w = self.target_width
-        h = self.target_height
-        dst = np.array([
-            [0, 0],
-            [w, 0],
-            [w, h],
-            [0, h]], dtype="float32")
-            
-        # Compute the perspective transform matrix and apply it
-        M = cv2.getPerspectiveTransform(rect, dst)
-        warped = cv2.warpPerspective(self.cv_image, M, (w, h))
-        
-        self.cv_image = warped
-        self.display_image = self.cv_image.copy() # Update display image
-        self.polygons = [] # Clear polygons as they don't match the new image
-        self.selected_polygon_index = None
-        self.dragging_point_index = None
-        self.selection_changed.emit(-1)
-        
-        self.scale_factor = 1.0 # Reset zoom after stretch
-        self.update_image_from_cv()
-        self.points = []
-        QMessageBox.information(self, "Success", f"Image stretched to {w}x{h} pixels.")
-
 
     def handle_zoom(self, event, viewport_pos):
         if self.image:
@@ -1306,11 +765,9 @@ class ImageCanvas(QWidget):
             painter.setBrush(Qt.NoBrush)
 
             for idx, poly in enumerate(self.polygons):
-                # Marked-overlapping > fill-selected > selected > normal
+                # Marked-overlapping > selected > normal
                 if idx in self.overlapping_indices:
                     painter.setPen(QPen(Qt.red, max(2, self.polygon_line_thickness * 2)))
-                elif idx in self.fill_selection:
-                    painter.setPen(QPen(Qt.blue, max(2, self.polygon_line_thickness * 2)))
                 elif idx == self.selected_polygon_index:
                     painter.setPen(QPen(Qt.magenta, self.polygon_line_thickness))
                 else:
@@ -1341,20 +798,6 @@ class ImageCanvas(QWidget):
             painter.setPen(QPen(Qt.yellow, 5))
             for pt in self.current_polygon:
                 painter.drawPoint(QPointF(pt[0], pt[1]))
-
-        # Draw stretch rectangle during drag
-        if self.selecting_mode and self.stretch_drag_start is not None and self.stretch_drag_current is not None:
-            x1, y1 = self.stretch_drag_start
-            x2, y2 = self.stretch_drag_current
-            
-            # Draw rectangle
-            painter.setPen(QPen(Qt.yellow, 2))
-            painter.drawRect(QRectF(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)))
-            
-            # Draw corner points
-            painter.setPen(QPen(Qt.red, 8))
-            painter.drawPoint(QPointF(x1, y1))
-            painter.drawPoint(QPointF(x2, y2))
 
         # Draw completed circles
         for idx, circ in enumerate(self.circles):
@@ -1427,17 +870,13 @@ class MainWindow(QMainWindow):
         
         # Sidebar container
         sidebar_widget = QWidget()
-        sidebar_widget.setFixedWidth(300)
         sidebar_layout = QVBoxLayout(sidebar_widget)
-        sidebar_layout.setContentsMargins(0, 0, 0, 0) # Remove extra margins
+        sidebar_layout.setContentsMargins(4, 4, 4, 4)
+        sidebar_layout.setSpacing(4)
         
         # Buttons
         load_btn = QPushButton("Load Image")
         load_btn.clicked.connect(self.load_image)
-        
-        self.stretch_btn = QPushButton("Stretch")
-        self.stretch_btn.clicked.connect(self.start_stretch_mode)
-        self.stretch_btn.setToolTip("Click 4 points on the image to define corners")
         
         self.polygon_btn = QPushButton("Polygon")
         self.polygon_btn.setCheckable(True)
@@ -1450,38 +889,6 @@ class MainWindow(QMainWindow):
             "Mark all polygons that share area with another polygon (red, "
             "thicker line). Sharing a single edge or corner is NOT flagged — "
             "only true overlap (non-zero intersection area). Re-click to refresh."
-        )
-
-        self.fill_polygon_btn = QPushButton("Fill Polygon")
-        self.fill_polygon_btn.setCheckable(True)
-        self.fill_polygon_btn.clicked.connect(self.toggle_fill_polygon_mode)
-        self.fill_polygon_btn.setToolTip(
-            "Click to enter Fill mode. Then click a group of polygons "
-            "(they turn blue) and click 'Fill Polygon' again to create a "
-            "new polygon that fills the gap region(s) between them, set "
-            "back by the chosen Gap distance from each surrounding edge."
-        )
-
-        self.fill_gap_spin = QDoubleSpinBox()
-        self.fill_gap_spin.setRange(0.0, 1000.0)
-        self.fill_gap_spin.setDecimals(2)
-        self.fill_gap_spin.setSingleStep(0.5)
-        self.fill_gap_spin.setValue(5.0)
-        self.fill_gap_spin.setSuffix(" px")
-        self.fill_gap_spin.setToolTip(
-            "Gap distance (image pixels). Used by both Fill Polygon (distance "
-            "from surrounding edges to the new fill) and Fix Gap (target "
-            "spacing between every pair of touching polygons)."
-        )
-
-        self.fix_gap_btn = QPushButton("Fix Gap")
-        self.fix_gap_btn.clicked.connect(self.apply_fix_gap)
-        self.fix_gap_btn.setToolTip(
-            "Set the gap between every pair of neighbouring polygons to "
-            "exactly Gap pixels. For each polygon: erase it, buffer all "
-            "other polygons by Gap, take the empty region around the "
-            "original polygon's location — that becomes the new polygon. "
-            "Same logic as Fill Polygon, applied to every polygon one by one."
         )
 
         self.circle_btn = QPushButton("Circle")
@@ -1523,49 +930,16 @@ class MainWindow(QMainWindow):
         self.height_spin.setToolTip("Target Height")
         self.height_spin.valueChanged.connect(self.update_resolution)
 
+        # Undo (Ctrl+Z) — restores the state before the last action.
+        undo_btn = QPushButton("Undo  (Ctrl+Z)")
+        undo_btn.setToolTip("Undo the last change (up to 30 steps).")
+        undo_btn.clicked.connect(self.undo)
+
         # Add widgets to sidebar
+        sidebar_layout.addWidget(undo_btn)
         sidebar_layout.addWidget(load_btn)
-        sidebar_layout.addWidget(self.stretch_btn)
         sidebar_layout.addWidget(self.polygon_btn)
         sidebar_layout.addWidget(self.find_overlaps_btn)
-        fill_row = QHBoxLayout()
-        fill_row.addWidget(self.fill_polygon_btn)
-        fill_row.addWidget(QLabel("Gap:"))
-        fill_row.addWidget(self.fill_gap_spin)
-        fill_row.addWidget(self.fix_gap_btn)
-        sidebar_layout.addLayout(fill_row)
-
-        # ── Copy Polygon (unified two-click workflow) ─────────────────
-        # Single button. Arms a stateful two-click gesture on the canvas:
-        # 1st click → source polygon (image content is remembered)
-        # 2nd click → target polygon (source's bbox contents are
-        #             non-uniformly stretched to fit the target's bbox,
-        #             then clipped to the target polygon shape via alpha)
-        # Escape at any point cancels the workflow.
-        # Toggle button: press once to enter Copy Polygon mode, click
-        # source (GREEN cross) then target (RED cross) as many times as
-        # you like — mode stays on until you unpress the button or hit
-        # Esc. Cursor colour is your live indicator of the current phase.
-        self.copy_poly_btn = QPushButton("Copy Polygon")
-        self.copy_poly_btn.setCheckable(True)
-        self.copy_poly_btn.setToolTip(
-            "Toggle Copy Polygon mode. GREEN cross = pick the SOURCE "
-            "polygon; after that the cursor turns to a RED cross = pick "
-            "the TARGET polygon (the source is warped into it). Then "
-            "the cursor cycles back to GREEN so you can copy another "
-            "polygon without pressing this button again. Un-press this "
-            "button (or press Esc) to exit."
-        )
-        self.copy_poly_btn.toggled.connect(self.on_copy_polygon_toggled)
-        sidebar_layout.addWidget(self.copy_poly_btn)
-        # Un-toggle the button when Esc exits copy mode on the canvas
-        # side, so the checked state stays in sync with reality.
-        self.canvas.copy_mode_ended.connect(
-            lambda: self._set_copy_button_checked_silent(False),
-        )
-
-        self.canvas.polygon_sampled.connect(self._on_polygon_sampled)
-        self.canvas.polygon_pasted.connect(self._on_polygon_pasted)
         sidebar_layout.addWidget(self.circle_btn)
         sidebar_layout.addWidget(save_btn)
         sidebar_layout.addWidget(save_circle_btn)
@@ -1574,7 +948,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(save_project_btn)
         sidebar_layout.addWidget(load_project_btn)
         
-        sidebar_layout.addSpacing(20)
+        sidebar_layout.addSpacing(8)
         sidebar_layout.addWidget(QLabel("Target Size:"))
         
         size_layout = QHBoxLayout()
@@ -1583,7 +957,7 @@ class MainWindow(QMainWindow):
         size_layout.addWidget(self.height_spin)
         sidebar_layout.addLayout(size_layout)
 
-        sidebar_layout.addSpacing(10)
+        sidebar_layout.addSpacing(4)
         sidebar_layout.addWidget(QLabel("Scale Image (%):" ))
 
         self.img_width_scale_spin = QDoubleSpinBox()
@@ -1612,7 +986,7 @@ class MainWindow(QMainWindow):
         apply_img_scale_btn.clicked.connect(self.apply_image_scale)
         sidebar_layout.addWidget(apply_img_scale_btn)
 
-        sidebar_layout.addSpacing(20)
+        sidebar_layout.addSpacing(8)
         
         # Image Tilt Control (applies to entire image)
         tilt_group = QGroupBox("Image Tilt")
@@ -1633,11 +1007,13 @@ class MainWindow(QMainWindow):
         tilt_group.setLayout(tilt_layout)
         sidebar_layout.addWidget(tilt_group)
 
-        sidebar_layout.addSpacing(20)
+        sidebar_layout.addSpacing(8)
 
         # Cleanup polygons group — bulk-erase polygons matching simple shape/size criteria.
         cleanup_group = QGroupBox("Cleanup polygons")
         cleanup_layout = QFormLayout()
+        # Labels on their own line so spinbox + button get the full width.
+        cleanup_layout.setRowWrapPolicy(QFormLayout.WrapAllRows)
 
         # Max control points
         pts_row = QHBoxLayout()
@@ -1981,7 +1357,15 @@ class MainWindow(QMainWindow):
         right_sidebar_layout.addStretch()
 
         # Add sidebar, scroll area, and right sidebar to main layout
-        main_layout.addWidget(sidebar_widget)
+        # Left sidebar lives in a vertical scroll area so every control
+        # stays reachable (and un-squashed) on short windows.
+        sidebar_scroll = QScrollArea()
+        sidebar_scroll.setWidget(sidebar_widget)
+        sidebar_scroll.setWidgetResizable(True)
+        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sidebar_scroll.setFrameShape(QScrollArea.NoFrame)
+        sidebar_scroll.setFixedWidth(320)
+        main_layout.addWidget(sidebar_scroll)
         main_layout.addWidget(self.scroll_area)
         main_layout.addWidget(right_sidebar_widget)
         
@@ -1995,6 +1379,167 @@ class MainWindow(QMainWindow):
         self._shortcut_p.activated.connect(self.shortcut_enter_polygon_mode)
         self._shortcut_esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
         self._shortcut_esc.activated.connect(self.shortcut_escape)
+
+        # ── Undo ──────────────────────────────────────────────────────
+        # Generic snapshot undo: a snapshot of the editable state is taken
+        # when any mouse button / key goes DOWN anywhere in the app, and
+        # after the matching release (once the action's handlers have run
+        # and no modal dialog is open) it is pushed onto the stack ONLY if
+        # the state actually changed. So every action — drawing, vertex
+        # drags, erasing, scaling, grid moves, sliders,
+        # loads — becomes one undo step without per-action code.
+        self._undo_stack: list[dict] = []
+        self._undo_limit = 30
+        self._undo_pending: dict | None = None
+        self._undo_end_scheduled = False
+        self._undo_img_cache = None     # last snapshotted image (owned copy)
+        self._shortcut_undo = QShortcut(QKeySequence.Undo, self)   # Ctrl+Z
+        self._shortcut_undo.setContext(Qt.ApplicationShortcut)
+        self._shortcut_undo.activated.connect(self.undo)
+        QApplication.instance().installEventFilter(self)
+
+    # ── undo implementation ──────────────────────────────────────────
+    @staticmethod
+    def _copy_poly_list(polys):
+        """Copy a list of point lists, keeping each point's type
+        (tuple or list) so the rest of the code sees what it expects."""
+        return [[(list(p) if isinstance(p, list) else p) for p in poly]
+                for poly in polys]
+
+    def _capture_state(self) -> dict:
+        c = self.canvas
+        img = c.cv_image
+        if img is not None:
+            cache = self._undo_img_cache
+            if (cache is None or cache.shape != img.shape
+                    or not np.array_equal(cache, img)):
+                cache = img.copy()          # image changed → own a new copy
+                self._undo_img_cache = cache
+            img = cache
+        orig = getattr(self, '_original_polygons', None)
+        return {
+            'cv_image':        img,
+            'polygons':        self._copy_poly_list(c.polygons),
+            'circles':         [list(ci) for ci in c.circles],
+            'fill_images':     dict(getattr(c, 'polygon_fill_images', {}) or {}),
+            'image_zoom':      dict(getattr(c, 'polygon_image_zoom', {}) or {}),
+            'overlapping':     set(c.overlapping_indices),
+            'image_tilt':      c.image_tilt,
+            'vertical_tilt':   c.vertical_tilt,
+            'global_sharpness': c.global_sharpness,
+            'show_grid':       c.show_grid,
+            'grid_size_percent': c.grid_size_percent,
+            'grid_aspect_ratio': c.grid_aspect_ratio,
+            'grid_offset_x':   c.grid_offset_x,
+            'grid_offset_y':   c.grid_offset_y,
+            'poly_tx':         c.polygon_translation_x,
+            'poly_ty':         c.polygon_translation_y,
+            'target_w':        c.target_width,
+            'target_h':        c.target_height,
+            'original_polygons': (self._copy_poly_list(orig)
+                                  if orig is not None else None),
+        }
+
+    @staticmethod
+    def _states_equal(a: dict, b: dict) -> bool:
+        for k in a:
+            if k == 'cv_image':
+                if a[k] is not b[k]:        # cached copies: same object ⇔ same image
+                    return False
+            elif k == 'fill_images':
+                fa, fb = a[k], b[k]
+                if fa.keys() != fb.keys() or any(fa[i] is not fb[i] for i in fa):
+                    return False
+            elif a[k] != b[k]:
+                return False
+        return True
+
+    def _undo_begin(self) -> None:
+        if self._undo_pending is None:
+            self._undo_pending = self._capture_state()
+
+    def _undo_schedule_end(self) -> None:
+        if not self._undo_end_scheduled:
+            self._undo_end_scheduled = True
+            QTimer.singleShot(0, self._undo_end)
+
+    def _undo_end(self) -> None:
+        self._undo_end_scheduled = False
+        if self._undo_pending is None:
+            return
+        # A dialog opened by the action is still up → the action hasn't
+        # finished yet; check again later.
+        if QApplication.activeModalWidget() is not None \
+                or QApplication.mouseButtons() != Qt.NoButton:
+            self._undo_end_scheduled = True
+            QTimer.singleShot(50, self._undo_end)
+            return
+        before, self._undo_pending = self._undo_pending, None
+        if not self._states_equal(before, self._capture_state()):
+            self._undo_stack.append(before)
+            if len(self._undo_stack) > self._undo_limit:
+                del self._undo_stack[0]
+
+    def undo(self) -> None:
+        """Ctrl+Z / Undo button: restore the state before the last action."""
+        self._undo_pending = None           # this key/click is not an action
+        if not self._undo_stack:
+            self.statusBar().showMessage("Nothing to undo.", 2000)
+            return
+        s = self._undo_stack.pop()
+        c = self.canvas
+        c.cv_image = s['cv_image'].copy() if s['cv_image'] is not None else None
+        c.polygons = self._copy_poly_list(s['polygons'])
+        c.circles = [list(ci) for ci in s['circles']]
+        c.polygon_fill_images = dict(s['fill_images'])
+        c.polygon_image_zoom = dict(s['image_zoom'])
+        c.overlapping_indices = set(s['overlapping'])
+        c.image_tilt = s['image_tilt']
+        c.vertical_tilt = s['vertical_tilt']
+        c.global_sharpness = s['global_sharpness']
+        c.show_grid = s['show_grid']
+        c.grid_size_percent = s['grid_size_percent']
+        c.grid_aspect_ratio = s['grid_aspect_ratio']
+        c.grid_offset_x = s['grid_offset_x']
+        c.grid_offset_y = s['grid_offset_y']
+        c.polygon_translation_x = s['poly_tx']
+        c.polygon_translation_y = s['poly_ty']
+        c.target_width = s['target_w']
+        c.target_height = s['target_h']
+        self._original_polygons = (self._copy_poly_list(s['original_polygons'])
+                                   if s['original_polygons'] is not None else None)
+        # Clear transient interaction state that may point at old indices.
+        c.current_polygon = []
+        c.selected_polygon_index = None
+        c.dragging_point_index = None
+        c.selected_circle_index = None
+        c.dragging_circle_index = None
+        c.resizing_circle_index = None
+        c.selection_changed.emit(-1)
+        # Sync sidebar widgets without re-triggering their handlers.
+        for w, v in ((self.image_tilt_slider, c.image_tilt),
+                     (self.vertical_tilt_slider, c.vertical_tilt),
+                     (self.sharpness_slider, c.global_sharpness),
+                     (self.grid_btn, c.show_grid),
+                     (self.grid_size_spin, c.grid_size_percent),
+                     (self.grid_aspect_spin, c.grid_aspect_ratio),
+                     (self.width_spin, c.target_width),
+                     (self.height_spin, c.target_height)):
+            try:
+                w.blockSignals(True)
+                if hasattr(w, 'setChecked') and isinstance(v, bool):
+                    w.setChecked(v)
+                else:
+                    w.setValue(v)
+            except Exception:
+                pass
+            finally:
+                w.blockSignals(False)
+        if c.cv_image is not None:
+            c.apply_effects()
+        c.update()
+        self.statusBar().showMessage(
+            f"Undo ({len(self._undo_stack)} step(s) left).", 2000)
 
     def shortcut_enter_polygon_mode(self):
         """P key: enter polygon mode (no-op if already in it). Mirrors a click on the Polygon button."""
@@ -2072,81 +1617,6 @@ class MainWindow(QMainWindow):
         if len(pts) < 3:
             return 0.0
         return float(cv2.contourArea(pts))
-
-    # ----- copy polygon (toggle-mode, cycles source ↔ target) -----------
-
-    def _set_copy_button_checked_silent(self, checked: bool):
-        """Set the Copy Polygon button's checked state WITHOUT firing
-        its toggled signal — used when the canvas exits via Esc and
-        we just need the checkbox visual to catch up."""
-        self.copy_poly_btn.blockSignals(True)
-        self.copy_poly_btn.setChecked(checked)
-        self.copy_poly_btn.blockSignals(False)
-
-    def on_copy_polygon_toggled(self, checked: bool):
-        """Copy Polygon toggle handler — pressed enters mode, unpressed
-        exits. While pressed, the canvas cycles between source phase
-        (green cross) and target phase (red cross) on every paste."""
-        if checked:
-            # Guard preconditions; if they fail, un-toggle the button.
-            if not self.canvas.polygons:
-                self._set_copy_button_checked_silent(False)
-                QMessageBox.warning(
-                    self, "No polygons",
-                    "Load or draw polygons first — Copy Polygon needs "
-                    "at least two polygons on the canvas.",
-                )
-                return
-            if self.canvas.cv_image is None:
-                self._set_copy_button_checked_silent(False)
-                QMessageBox.warning(
-                    self, "No image",
-                    "Load an image — the paste needs image pixels to warp.",
-                )
-                return
-            # Arm source phase (green cross).
-            self.canvas.sample_polygon_mode = True
-            self.canvas.paste_polygon_mode = False
-            self.canvas.copy_polygon_workflow = True
-            self.canvas.setCursor(self.canvas._cursor_source_phase)
-            self.statusBar().showMessage(
-                "Copy Polygon ON — GREEN cross: click a SOURCE polygon. "
-                "Unpress the button or hit Esc to exit.",
-            )
-        else:
-            # Exit: clear all copy-mode flags and restore the arrow.
-            self.canvas.sample_polygon_mode = False
-            self.canvas.paste_polygon_mode = False
-            self.canvas.copy_polygon_workflow = False
-            self.canvas.setCursor(Qt.ArrowCursor)
-            self.statusBar().showMessage("Copy Polygon OFF")
-
-    def _on_polygon_sampled(self, idx: int) -> None:
-        n = (
-            len(self.canvas.polygons[idx])
-            if 0 <= idx < len(self.canvas.polygons) else 0
-        )
-        if self.canvas.copy_polygon_workflow:
-            self.statusBar().showMessage(
-                f"Source = #{idx} ({n} vertices). Cursor is RED now — "
-                f"click a TARGET polygon to paste. Esc to cancel.",
-            )
-        else:
-            self.statusBar().showMessage(
-                f"Source polygon set to #{idx} ({n} vertices).",
-            )
-
-    def _on_polygon_pasted(self, idx: int) -> None:
-        src = self.canvas.sampled_polygon_index
-        if self.canvas.copy_polygon_workflow:
-            self.statusBar().showMessage(
-                f"Copied polygon #{src} → #{idx}. Cursor is GREEN again "
-                f"— click another SOURCE, or un-press Copy Polygon.",
-            )
-        else:
-            self.statusBar().showMessage(
-                f"Copied polygon #{src} → #{idx}.",
-            )
 
     def on_polygon_selection_changed(self, idx: int) -> None:
         """Status-bar hook: when the canvas selection changes, show the
@@ -2414,16 +1884,6 @@ class MainWindow(QMainWindow):
     def update_vertical_tilt(self):
         self.canvas.vertical_tilt = self.vertical_tilt_slider.value()
         self.canvas.apply_effects()
-
-    def start_stretch_mode(self):
-        # Uncheck polygon / circle buttons if checked
-        if self.polygon_btn.isChecked():
-            self.polygon_btn.setChecked(False)
-            self.canvas.stop_polygon_drawing()
-        if self.circle_btn.isChecked():
-            self.circle_btn.setChecked(False)
-            self.canvas.stop_circle_drawing()
-        self.canvas.start_stretch_selection()
 
     def toggle_polygon_mode(self):
         if self.polygon_btn.isChecked():
@@ -3678,317 +3138,6 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load array: {str(e)}")
 
-    def toggle_fill_polygon_mode(self):
-        """Two-step workflow:
-          - First click: enter Fill mode. Canvas clicks toggle polygons into
-            the blue-highlighted selection set.
-          - Second click: leave Fill mode. If ≥2 polygons are selected,
-            compute the gap region between them (each polygon buffered
-            outward by `Gap` and unioned; the union's interior holes are
-            the gap regions) and add each one as a new polygon. Otherwise
-            just exit without creating anything.
-        """
-        if self.fill_polygon_btn.isChecked():
-            # Entering fill mode.
-            # Exit other modes so the click handler doesn't fight them.
-            if self.canvas.drawing_polygon:
-                self.canvas.drawing_polygon = False
-                self.polygon_btn.setChecked(False)
-            if self.canvas.drawing_circle:
-                self.canvas.drawing_circle = False
-                self.circle_btn.setChecked(False)
-            self.canvas.selecting_mode = False
-            self.canvas.fill_mode = True
-            self.canvas.fill_selection = set()
-            self.canvas.selected_polygon_index = None
-            self.canvas.update()
-            self.statusBar().showMessage(
-                "Fill mode: click polygons to add to the group (they turn blue), "
-                "then click 'Fill Polygon' again to create the fill."
-            ) if hasattr(self, "statusBar") else None
-            return
-
-        # Leaving fill mode — compute the fill from the current selection.
-        self.canvas.fill_mode = False
-        selected_indices = sorted(self.canvas.fill_selection)
-        self.canvas.fill_selection = set()
-        self.canvas.update()
-        if len(selected_indices) < 2:
-            QMessageBox.information(
-                self, "Fill cancelled",
-                f"Need at least 2 polygons selected (you had "
-                f"{len(selected_indices)}). Nothing created.",
-            )
-            return
-
-        try:
-            from shapely.geometry import Polygon as ShapelyPolygon
-            from shapely.ops import unary_union
-            from shapely.validation import make_valid
-        except ImportError as e:
-            QMessageBox.critical(
-                self, "Shapely required",
-                f"This feature needs the 'shapely' package.\n\n{e}",
-            )
-            return
-
-        def to_shapely(poly):
-            if len(poly) < 3:
-                return None
-            try:
-                sp = ShapelyPolygon(poly)
-                if not sp.is_valid:
-                    sp = make_valid(sp)
-                if sp.geom_type == "Polygon":
-                    return sp
-                if hasattr(sp, "geoms"):
-                    parts = [g for g in sp.geoms if g.geom_type == "Polygon"]
-                    if parts:
-                        return max(parts, key=lambda g: g.area)
-            except Exception:
-                return None
-            return None
-
-        gap = float(self.fill_gap_spin.value())
-        shapes = [to_shapely(self.canvas.polygons[i]) for i in selected_indices]
-        shapes = [s for s in shapes if s is not None]
-        if len(shapes) < 2:
-            QMessageBox.warning(
-                self, "Fill failed",
-                "Could not build valid polygons from the selection.",
-            )
-            return
-
-        try:
-            buffered = [s.buffer(gap) for s in shapes]
-            combined = unary_union(buffered)
-        except Exception as e:
-            QMessageBox.critical(self, "Fill failed", f"{type(e).__name__}: {e}")
-            return
-
-        # Each interior ring of `combined` is a gap region — boundary already
-        # `gap` away from the original polygons.
-        geoms = (
-            [combined] if combined.geom_type == "Polygon"
-            else (list(combined.geoms) if hasattr(combined, "geoms") else [])
-        )
-        new_polys = []
-        for g in geoms:
-            if g.geom_type != "Polygon":
-                continue
-            for ring in g.interiors:
-                coords = list(ring.coords)
-                if len(coords) >= 4 and coords[0] == coords[-1]:
-                    coords = coords[:-1]
-                if len(coords) >= 3:
-                    new_polys.append([(float(x), float(y)) for x, y in coords])
-
-        if not new_polys:
-            QMessageBox.information(
-                self, "No gap region",
-                f"With gap={gap:g} px the selected polygons don't enclose any "
-                f"interior gap. Try a smaller gap, or pick polygons that "
-                f"actually surround an empty area.",
-            )
-            return
-
-        first_new_idx = len(self.canvas.polygons)
-        self.canvas.polygons.extend(new_polys)
-        # Highlight the first new fill polygon so the user sees what was added.
-        self.canvas.selected_polygon_index = first_new_idx
-        self.canvas.update()
-        QMessageBox.information(
-            self, "Fill created",
-            f"Added {len(new_polys)} fill polygon"
-            f"{'s' if len(new_polys) != 1 else ''} "
-            f"({gap:g} px from surrounding edges).",
-        )
-
-    def apply_fix_gap(self):
-        """Set the gap between every pair of neighbouring polygons to exactly
-        Gap pixels. For each polygon, in order:
-
-          1. Erase the polygon from the working set.
-          2. Buffer all other polygons outward by Gap (same buffer used by
-             Fill Polygon's interior-hole detection).
-          3. Subtract that union from the bounding rectangle of all polygons.
-          4. Take the connected component containing the original polygon's
-             representative point — that becomes the new polygon.
-
-        Polygons grow when the previous gap was larger than Gap, shrink when
-        it was smaller. The outer envelope of the arrangement (the bounding
-        rectangle) is preserved because it bounds the allowed region. Two
-        passes are run so later polygons see the updated shapes of earlier
-        ones — stabilises after the second pass.
-        """
-        polys = self.canvas.polygons
-        if not polys:
-            QMessageBox.information(self, "No polygons", "Nothing to fix.")
-            return
-
-        gap = float(self.fill_gap_spin.value())
-        if gap <= 0:
-            QMessageBox.information(
-                self, "Gap must be positive",
-                "Set Gap > 0 to apply Fix Gap.",
-            )
-            return
-
-        confirm = QMessageBox.question(
-            self, "Fix Gap",
-            f"Set the gap between every pair of neighbouring polygons to "
-            f"exactly {gap:g} px. Each polygon is redrawn using the same "
-            f"buffer logic as Fill Polygon. Polygons grow or shrink slightly; "
-            f"the outer envelope of the arrangement is preserved. "
-            f"This operation is NOT undoable. Continue?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-        )
-        if confirm != QMessageBox.Yes:
-            return
-
-        try:
-            from shapely.geometry import Polygon as ShapelyPolygon, box
-            from shapely.ops import unary_union
-            from shapely.validation import make_valid
-        except ImportError as e:
-            QMessageBox.critical(
-                self, "Shapely required",
-                f"This feature needs the 'shapely' package.\n\n{e}",
-            )
-            return
-
-        def to_shapely(poly):
-            if len(poly) < 3:
-                return None
-            try:
-                sp = ShapelyPolygon(poly)
-                if not sp.is_valid:
-                    sp = make_valid(sp)
-                if sp.geom_type == "Polygon":
-                    return sp
-                if hasattr(sp, "geoms"):
-                    parts = [g for g in sp.geoms if g.geom_type == "Polygon"]
-                    if parts:
-                        return max(parts, key=lambda g: g.area)
-            except Exception:
-                return None
-            return None
-
-        shapes = [to_shapely(p) for p in polys]
-        valid_idxs = [i for i, s in enumerate(shapes) if s is not None]
-        if len(valid_idxs) < 2:
-            QMessageBox.information(
-                self, "Need at least 2 polygons",
-                "Fix Gap needs at least 2 valid polygons.",
-            )
-            return
-
-        # Active region = bounding rectangle of all polygons. The polygons'
-        # new shapes are constrained to lie inside this rectangle, which
-        # preserves the outer envelope of the arrangement.
-        union_all = unary_union([shapes[i] for i in valid_idxs])
-        minx, miny, maxx, maxy = union_all.bounds
-        active = box(minx, miny, maxx, maxy)
-
-        # Stash original representative points — the seed for "which connected
-        # component is this polygon's new shape" — before we start mutating.
-        seeds = {}
-        for i in valid_idxs:
-            seeds[i] = shapes[i].representative_point()
-
-        # Two passes: pass 1 grows/shrinks each polygon based on the original
-        # arrangement; pass 2 lets each polygon see the updated neighbours.
-        # Most cases converge after the first pass; the second is a safety net.
-        modified = 0
-        dropped = 0
-        split = 0
-        for iteration in range(2):
-            for i in valid_idxs:
-                if shapes[i] is None:
-                    continue
-                others = [
-                    shapes[j] for j in valid_idxs
-                    if j != i and shapes[j] is not None
-                ]
-                if not others:
-                    continue
-                try:
-                    buffered = unary_union([o.buffer(gap) for o in others])
-                    allowed = active.difference(buffered)
-                except Exception:
-                    continue
-                if allowed.is_empty:
-                    continue
-                seed = seeds[i]
-                geoms = (
-                    [allowed] if allowed.geom_type == "Polygon"
-                    else (list(allowed.geoms) if hasattr(allowed, "geoms") else [])
-                )
-                new_shape = None
-                for g in geoms:
-                    if g.geom_type != "Polygon":
-                        continue
-                    if g.contains(seed) or g.touches(seed):
-                        new_shape = g
-                        break
-                if new_shape is None:
-                    # Seed didn't land in any allowed component (rare). Skip
-                    # this polygon — leave it at its current shape.
-                    continue
-                shapes[i] = new_shape
-
-        # Convert back to polygon coordinate lists, count outcomes by comparing
-        # final shape area to the (re-built) original shape area.
-        new_polys = []
-        for orig_i, orig_poly in enumerate(polys):
-            sp = shapes[orig_i] if orig_i < len(shapes) else None
-            if sp is None or sp.is_empty:
-                dropped += 1
-                continue
-            if sp.geom_type != "Polygon":
-                if hasattr(sp, "geoms"):
-                    parts = [g for g in sp.geoms if g.geom_type == "Polygon"]
-                    if parts:
-                        for g in parts:
-                            coords = list(g.exterior.coords)
-                            if len(coords) >= 4 and coords[0] == coords[-1]:
-                                coords = coords[:-1]
-                            if len(coords) >= 3:
-                                new_polys.append([(float(x), float(y)) for x, y in coords])
-                        if len(parts) > 1:
-                            split += 1
-                        modified += 1
-                        continue
-                dropped += 1
-                continue
-            coords = list(sp.exterior.coords)
-            if len(coords) >= 4 and coords[0] == coords[-1]:
-                coords = coords[:-1]
-            if len(coords) >= 3:
-                new_polys.append([(float(x), float(y)) for x, y in coords])
-                # Treat any non-identical reshape as "modified" for the count.
-                orig_shape = to_shapely(orig_poly)
-                if orig_shape is None or not sp.equals(orig_shape):
-                    modified += 1
-
-        self.canvas.polygons = new_polys
-        self.canvas.selected_polygon_index = None
-        self.canvas.dragging_point_index = None
-        self.canvas.overlapping_indices = set()
-        self.canvas.fill_selection = set()
-        self.canvas.selection_changed.emit(-1)
-        self.canvas.update()
-
-        msg = (
-            f"Set gap to {gap:g} px. {len(new_polys)} polygon"
-            f"{'s' if len(new_polys) != 1 else ''} remain ({modified} modified)."
-        )
-        if dropped:
-            msg += f" Dropped {dropped}."
-        if split:
-            msg += f" {split} polygon{'s' if split != 1 else ''} pinched into multiple pieces."
-        QMessageBox.information(self, "Fix Gap done", msg)
-
     def find_overlapping_polygons(self):
         """Mark all polygons whose interior shares non-zero area with another
         polygon. Shared edges / corners alone are not flagged. Marked polygons
@@ -4129,9 +3278,7 @@ class MainWindow(QMainWindow):
                 # Reset state
                 self.canvas.display_image = self.canvas.cv_image.copy()
                 self.canvas.scale_factor = 1.0
-                self.canvas.points = []
                 self.canvas.current_polygon = []
-                self.canvas.selecting_mode = False
                 self.canvas.drawing_polygon = False
                 self.canvas.selected_polygon_index = None
                 self.canvas.dragging_point_index = None
@@ -4145,6 +3292,17 @@ class MainWindow(QMainWindow):
 
 
     def eventFilter(self, source, event):
+        # Undo bookkeeping (app-wide filter): snapshot on press, compare
+        # after release. Begin is idempotent, so the same event delivered
+        # to several widgets is harmless.
+        et = event.type()
+        if et in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick,
+                  QEvent.KeyPress):
+            if getattr(self, '_undo_stack', None) is not None:
+                self._undo_begin()
+        elif et in (QEvent.MouseButtonRelease, QEvent.KeyRelease):
+            if getattr(self, '_undo_stack', None) is not None:
+                self._undo_schedule_end()
         if source == self.scroll_area.viewport() and event.type() == QEvent.Wheel:
             self.canvas.handle_zoom(event, event.pos())
             return True
